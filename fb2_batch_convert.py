@@ -682,7 +682,7 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
     else:
         converted = [_convert_one(b, no_images) for b in books]
 
-    results = {"ok": [], "fail": [], "removed_images": 0}
+    results = {"ok": [], "fail": [], "removed_books": []}
     seen_names = set()
     # EPUB уже deflate-нут — во внешнем zip храним без пережатия
     with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as out:
@@ -703,7 +703,8 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
                 results["fail"].append((str(book.relative_to(base)), err))
                 print(f"  [!] {book.relative_to(base)}: {err}", file=sys.stderr)
             else:
-                results["removed_images"] += removed
+                if removed:
+                    results["removed_books"].append(str(book.relative_to(base)))
                 out.writestr(arcname, data)
                 if include_fb2:
                     fb2_rel = str(arc_dir / book.name) if str(arc_dir) != "." else book.name
@@ -789,7 +790,10 @@ def main():
         for src, err in fail:
             print(f"  {src}: {err}")
     if args.no_images:
-        print(f"\n🖼 Картинки убраны из книг: {results['removed_images']}")
+        rb = results["removed_books"]
+        print(f"\n🖼 Картинки убраны из книг ({len(rb)}):")
+        for src in rb:
+            print(f"  {src}")
     return 0 if not fail else 1
 
 

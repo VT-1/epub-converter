@@ -29,7 +29,9 @@ no servers. 🚀
   others on ESP32)
 - **Text-only EPUB** (the "Text only" checkbox): conversion without any
   images — text only; in the CLI — the `--no-images` flag. When a mode
-  is active, the report shows an "images removed/recompressed: N" line
+  is active, the report lists the books whose images were removed /
+  recompressed ("images removed from books (N)" / "images recompressed
+  in books (N)")
 - 100% local — your books never leave your computer
 - No installs, no dependencies, no backend; works offline — just open the
   HTML file
