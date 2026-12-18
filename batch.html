@@ -78,14 +78,24 @@
                         Перетащите папку, zip-архив или несколько .fb2 файлов
                     </p>
                     <p class="text-sm text-gray-500 mb-4">
-                        или нажмите, чтобы выбрать
+                        или выберите ниже
                     </p>
-                    <button
-                        type="button"
-                        class="bg-purple-600 text-white px-6 py-2 rounded-full hover:bg-purple-700 transition-colors font-medium"
-                    >
-                        Выбрать
-                    </button>
+                    <div class="flex gap-3 justify-center flex-wrap">
+                        <button
+                            type="button"
+                            id="pickDirBtn"
+                            class="bg-purple-600 text-white px-6 py-2 rounded-full hover:bg-purple-700 transition-colors font-medium"
+                        >
+                            📁 Выбрать папку
+                        </button>
+                        <button
+                            type="button"
+                            id="pickFilesBtn"
+                            class="bg-white text-purple-700 border border-purple-300 px-6 py-2 rounded-full hover:bg-purple-50 transition-colors font-medium"
+                        >
+                            📄 Файлы / zip
+                        </button>
+                    </div>
                     <input
                         type="file"
                         id="fileInput"
@@ -101,15 +111,8 @@
                         class="hidden"
                     />
                     <p class="text-xs text-gray-400 mt-4">
-                        Кнопка «Выбрать» — файлы/архив; папку можно перетащить
-                        прямо в зону или выбрать кнопкой
-                        <button
-                            type="button"
-                            id="dirBtn"
-                            class="underline text-purple-500"
-                        >
-                            папку
-                        </button>
+                        Папку, архив или файлы можно также перетащить прямо в
+                        эту зону.
                     </p>
                 </div>
 
@@ -181,7 +184,8 @@
             const dropZone = document.getElementById("dropZone");
             const fileInput = document.getElementById("fileInput");
             const dirInput = document.getElementById("dirInput");
-            const dirBtn = document.getElementById("dirBtn");
+            const pickDirBtn = document.getElementById("pickDirBtn");
+            const pickFilesBtn = document.getElementById("pickFilesBtn");
             const progressContainer =
                 document.getElementById("progressContainer");
             const progressBar = document.getElementById("progressBar");
@@ -196,13 +200,46 @@
 
             // ===== Events =====
             dropZone.addEventListener("click", (e) => {
-                if (e.target === dirBtn) return;
+                if (e.target.closest("button")) return;
                 fileInput.click();
             });
-            dirBtn.addEventListener("click", (e) => {
+            pickFilesBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                dirInput.click();
+                fileInput.click();
             });
+            pickDirBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                pickDirectory();
+            });
+
+            // Выбор папки: File System Access API, иначе скрытый
+            // webkitdirectory-инпут (Firefox/Safari без showDirectoryPicker).
+            async function pickDirectory() {
+                if (window.showDirectoryPicker) {
+                    try {
+                        const dirHandle = await window.showDirectoryPicker();
+                        const books = [];
+                        await walkDirHandle(dirHandle, "", books);
+                        await processBooks(books, dirHandle.name);
+                        return;
+                    } catch (err) {
+                        if (err && err.name === "AbortError") return; // отмена
+                        // прочая ошибка → fallback на legacy-инпут
+                    }
+                }
+                dirInput.click();
+            }
+
+            async function walkDirHandle(handle, prefix, books) {
+                for await (const [name, child] of handle.entries()) {
+                    if (child.kind === "file") {
+                        const file = await child.getFile();
+                        books.push({ path: prefix + name, file });
+                    } else {
+                        await walkDirHandle(child, prefix + name + "/", books);
+                    }
+                }
+            }
             dropZone.addEventListener("dragover", (e) => {
                 e.preventDefault();
                 dropZone.classList.remove("border-purple-300");
@@ -658,7 +695,9 @@
                     compressionOptions: { level: 9 },
                 });
                 const zipName = `${
-                    (outZipStem || "books").replace(/[^\w\s.-]+/g, "") || "books"
+                    (outZipStem || "books")
+                        .replace(/[^\p{L}\p{N}\s._-]+/gu, "")
+                        .trim() || "books"
                 }.zip`;
                 downloadBtn.href = URL.createObjectURL(outBlob);
                 downloadBtn.download = zipName;
@@ -963,7 +1002,7 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                     (s || "book")
                         .normalize("NFKD")
                         .replace(/[\u0300-\u036f]/g, "")
-                        .replace(/[^\p{L}\p{N}\s.-]+/gu, "")
+                        .replace(/[^\p{L}\p{N}\s._-]+/gu, "")
                         .trim()
                         .replace(/\s+/g, "_")
                         .substring(0, 80) || "book"
