@@ -389,11 +389,15 @@ def slugify(s):
     return s or "book"
 
 
-def collect_binaries(root):
+def collect_binaries(root, keep=None):
+    """Бинари книги; keep — множество id, которые оставить (остальные
+    пропускаются)."""
     binaries = {}
     for b in root.iter():
         bid = b.get("id")
         if ln(b.tag) == "binary" and bid:
+            if keep is not None and bid not in keep:
+                continue
             mime = (b.get("content-type") or "image/jpeg").lower()
             data = re.sub(r"\s+", "", b.text or "")
             binaries[bid] = {
@@ -402,6 +406,28 @@ def collect_binaries(root):
                 "ext": mime_to_ext(mime),
             }
     return binaries
+
+
+def find_cover_id(root):
+    """id бинаря обложки: <coverpage><image l:href="#…">; фолбэк —
+    бинарь с именем, начинающимся на cover."""
+    for el in root.iter():
+        if ln(el.tag) == "coverpage":
+            for c in el.iter():
+                if ln(c.tag) == "image":
+                    href = (
+                        c.get("{http://www.w3.org/1999/xlink}href")
+                        or c.get("href")
+                        or ""
+                    )
+                    if href:
+                        return href.lstrip("#")
+            break
+    for b in root.iter():
+        bid = b.get("id")
+        if ln(b.tag) == "binary" and bid and bid.lower().startswith("cover"):
+            return bid
+    return None
 
 
 def extract_metadata(root, fallback_title=None):
@@ -562,9 +588,10 @@ def build_content_opf(meta, manifest_items, spine_ids):
 </package>"""
 
 
-def fb2_to_epub(fb2_path: Path, no_images=False):
+def fb2_to_epub(fb2_path: Path, no_images=False, covers_only=False):
     """Конвертация одного FB2 в EPUB-байты → (bytes, repaired).
-    no_images=True — текстовый EPUB без изображений.
+    no_images=True — текстовый EPUB без изображений;
+    covers_only=True — остаётся лишь картинка обложки.
     Бросает ValueError при ошибке."""
     raw = book_bytes(fb2_path)
     text = decode_fb2(raw)
@@ -584,16 +611,24 @@ def fb2_to_epub(fb2_path: Path, no_images=False):
             ) from e
     fallback_title = fb2_path.stem.replace("_", " ").strip() or "Untitled"
     meta = extract_metadata(root, fallback_title)
-    binaries = {} if no_images else collect_binaries(root)
+    cover_id = find_cover_id(root) if covers_only else None
+    if covers_only:
+        binaries = collect_binaries(
+            root, keep={cover_id} if cover_id else set()
+        )
+    else:
+        binaries = {} if no_images else collect_binaries(root)
     chapters = extract_chapters(root, binaries)
     if not chapters:
         raise ValueError("в FB2 не найдено ни одной контент-секции")
-    # Статистика отчёта: сколько картинок убрал режим --no-images
-    removed_images = 0
-    if no_images:
-        for b in root.iter():
-            if ln(b.tag) == "binary" and b.get("id"):
-                removed_images += 1
+    # Статистика отчёта: сколько картинок убрали режимы (--no-images /
+    # --covers-only)
+    total_images = sum(
+        1 for b in root.iter() if ln(b.tag) == "binary" and b.get("id")
+    )
+    removed_images = (
+        total_images if no_images else total_images - len(binaries)
+    )
 
     lang = (meta["lang"] or "en").lower()
     buf = io.BytesIO()
@@ -642,8 +677,12 @@ def fb2_to_epub(fb2_path: Path, no_images=False):
                 epub.writestr(zi, b["data"])
             else:
                 epub.writestr(img_name, b["data"])
-            manifest.append({"id": f"img_{bid}", "href": f"images/{bid}.{ext}",
-                             "mediaType": b["mime"]})
+            item = {"id": f"img_{bid}", "href": f"images/{bid}.{ext}",
+                    "mediaType": b["mime"]}
+            # «Только обложки»: единственный оставшийся бинарь — обложка
+            if covers_only and bid == cover_id:
+                item["properties"] = "cover-image"
+            manifest.append(item)
 
         epub.writestr("OEBPS/nav.xhtml", build_nav_xhtml(meta["title"], chapters, lang))
         manifest.append({"id": "nav", "href": "nav.xhtml",
@@ -668,17 +707,18 @@ def find_books(base: Path):
     return books
 
 
-def _convert_one(book: Path, no_images=False):
+def _convert_one(book: Path, no_images=False, covers_only=False):
     """Воркер: одна книга → (book, data|None, repaired, removed, err)."""
     try:
-        data, repaired, removed = fb2_to_epub(book, no_images)
+        data, repaired, removed = fb2_to_epub(book, no_images, covers_only)
         return (book, data, repaired, removed, None)
     except Exception as e:  # noqa: BLE001
         return (book, None, False, 0, str(e))
 
 
 def convert_batch(input_path: Path, output: Path, keep_structure=False,
-                  include_fb2=False, jobs=None, no_images=False):
+                  include_fb2=False, jobs=None, no_images=False,
+                  covers_only=False):
     tmp = None
     if input_path.is_dir():
         base = input_path
@@ -707,9 +747,10 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
     if n_workers > 1 and len(books) > 1:
         with ProcessPoolExecutor(max_workers=n_workers) as ex:
             converted = list(
-                ex.map(partial(_convert_one, no_images=no_images), books))
+                ex.map(partial(_convert_one, no_images=no_images,
+                               covers_only=covers_only), books))
     else:
-        converted = [_convert_one(b, no_images) for b in books]
+        converted = [_convert_one(b, no_images, covers_only) for b in books]
 
     results = {"ok": [], "fail": [], "removed_books": []}
     seen_names = set()
@@ -786,7 +827,11 @@ def main():
                     help="число процессов конвертации (по умолчанию — все ядра)")
     ap.add_argument("--no-images", action="store_true",
                     help="текстовый EPUB: без изображений и обложек")
+    ap.add_argument("--covers-only", action="store_true",
+                    help="только обложка: остальные картинки убрать")
     args = ap.parse_args()
+    if args.no_images and args.covers_only:
+        ap.error("--no-images и --covers-only вместе несовместимы")
 
     input_path = Path(args.input).expanduser()
     if not input_path.exists():
@@ -803,7 +848,8 @@ def main():
                             keep_structure=args.keep_structure,
                             include_fb2=args.include_fb2,
                             jobs=args.jobs,
-                            no_images=args.no_images)
+                            no_images=args.no_images,
+                            covers_only=args.covers_only)
 
     ok = results["ok"]
     clean = [(s, a) for s, a, r in ok if not r]
@@ -826,7 +872,7 @@ def main():
         print(f"\n✗ С ошибкой ({len(fail)}):")
         for src, err in fail:
             print(f"  {src}: {err}")
-    if args.no_images:
+    if args.no_images or args.covers_only:
         rb = results["removed_books"]
         print(f"\n🖼 Картинки убраны из книг ({len(rb)}):")
         for src in rb:

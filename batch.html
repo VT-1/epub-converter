@@ -115,6 +115,17 @@
                             />
                             <span>📄 Только текст (без картинок)</span>
                         </label>
+                        <label
+                            class="inline-flex items-center gap-1.5 cursor-pointer select-none"
+                            title="Оставить в EPUB только картинку обложки; все остальные картинки будут убраны."
+                        >
+                            <input
+                                type="checkbox"
+                                id="coversOnlyChk"
+                                class="w-4 h-4 accent-purple-600"
+                            />
+                            <span>📕 Только обложки</span>
+                        </label>
                     </div>
                     <input
                         type="file"
@@ -276,17 +287,21 @@
             const downloadBtn = document.getElementById("downloadBtn");
             const liteImagesChk = document.getElementById("liteImagesChk");
             const noImagesChk = document.getElementById("noImagesChk");
+            const coversOnlyChk = document.getElementById("coversOnlyChk");
 
             // Галки режимов картинок взаимоисключающие: отметка одной
-            // снимает отметку с другой (побеждает последняя нажатая).
-            // «Без картинок» подчиняет «слабые устройства» (пережимать
-            // нечего), поэтому обе одновременно не нужны.
-            liteImagesChk.addEventListener("change", () => {
-                if (liteImagesChk.checked) noImagesChk.checked = false;
-            });
-            noImagesChk.addEventListener("change", () => {
-                if (noImagesChk.checked) liteImagesChk.checked = false;
-            });
+            // снимает отметку с двух других (побеждает последняя нажатая).
+            // Одновременно имеют смысл только режимы: все картинки /
+            // пережатые / только обложка / без картинок.
+            const modeChks = [liteImagesChk, noImagesChk, coversOnlyChk];
+            modeChks.forEach((c) =>
+                c.addEventListener("change", () => {
+                    if (c.checked)
+                        modeChks.forEach((o) => {
+                            if (o !== c) o.checked = false;
+                        });
+                }),
+            );
 
             // ===== Events =====
             dropZone.addEventListener("click", (e) => {
@@ -773,12 +788,42 @@
                 const binaries = {};
                 let imagesRemoved = 0;
                 let imagesRecompressed = 0;
+                let coverId = null;
+                const allBinaries = xmlDoc.querySelectorAll("binary[id]");
                 if (imgOpts && imgOpts.noImages) {
-                    imagesRemoved =
-                        xmlDoc.querySelectorAll("binary[id]").length;
+                    imagesRemoved = allBinaries.length;
                 } else {
-                    xmlDoc.querySelectorAll("binary[id]").forEach((b) => {
+                    // «Только обложки»: остаётся лишь бинарь обложки —
+                    // <coverpage><image l:href="#…">, фолбэк — бинарь
+                    // с именем cover*. Обложки нет — убираем все.
+                    let only = null;
+                    if (imgOpts && imgOpts.coversOnly) {
+                        const cp = xmlDoc.querySelector("coverpage image");
+                        const href =
+                            cp &&
+                            (cp.getAttribute("xlink:href") ||
+                                cp.getAttributeNS(
+                                    "http://www.w3.org/1999/xlink",
+                                    "href",
+                                ) ||
+                                "");
+                        only = href ? href.replace(/^#/, "") : null;
+                        if (!only) {
+                            for (const b of allBinaries) {
+                                if (/^cover/i.test(b.getAttribute("id"))) {
+                                    only = b.getAttribute("id");
+                                    break;
+                                }
+                            }
+                        }
+                        coverId = only;
+                    }
+                    allBinaries.forEach((b) => {
                         const id = b.getAttribute("id");
+                        if (imgOpts && imgOpts.coversOnly && id !== only) {
+                            imagesRemoved++;
+                            return;
+                        }
                         const mime = (
                             b.getAttribute("content-type") || "image/jpeg"
                         ).toLowerCase();
@@ -810,6 +855,7 @@
                     repaired,
                     imagesRemoved,
                     imagesRecompressed,
+                    coverId,
                 };
             }
 
@@ -898,6 +944,11 @@
                         id: `img_${id}`,
                         href: `images/${id}.${ext}`,
                         mediaType: bin.mime,
+                        // «Только обложки»: единственный оставшийся
+                        // бинарь — обложка
+                        ...(id === parts.coverId
+                            ? { properties: "cover-image" }
+                            : {}),
                     });
                 }
 
@@ -1106,6 +1157,7 @@
                 const imgOpts = {
                     lite: liteImagesChk.checked,
                     noImages: noImagesChk.checked,
+                    coversOnly: coversOnlyChk.checked,
                 };
                 resultsDiv.classList.add("hidden");
                 okList.innerHTML = "";
@@ -1359,7 +1411,7 @@
                 // таких книг нет — покажем 0).
                 let imgLabel = "";
                 let imgBooks = [];
-                if (imgOpts.noImages) {
+                if (imgOpts.noImages || imgOpts.coversOnly) {
                     imgLabel = "Картинки убраны из книг";
                     imgBooks = imgRemovedBooks;
                 } else if (imgOpts.lite) {

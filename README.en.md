@@ -28,6 +28,9 @@ no servers. 🚀
   image-heavy books and weak ESP32-based readers (Xteink X3/X4/X4
   Pro/X4 Classic, Seeed Studio Sticky, EEGO Reader A4, BOOX Picco and
   others on ESP32)
+- **Covers only** (the "Covers only" checkbox): the book keeps only its
+  cover image (from `<coverpage>`); all other images are removed; in the
+  CLI — the `--covers-only` flag
 - **Text-only EPUB** (the "Text only" checkbox): conversion without any
   images — text only; in the CLI — the `--no-images` flag. When a mode
   is active, the report lists the books whose images were removed /
@@ -45,8 +48,8 @@ no servers. 🚀
 2. Drag a **folder** (with subfolders), a **.zip** archive, or pick several
    **.fb2/.xml/.fb2.zip** files (the «📁 Выбрать папку» / «📄 Файлы / zip» buttons).
    Optional checkboxes: **«📱 Слабые устройства»** (downscale and recompress
-   images) and **«📄 Только текст»** (no images); they are mutually
-   exclusive.
+   images), **«📕 Только обложки»** (keep only the cover image) and
+   **«📄 Только текст»** (no images); they are mutually exclusive.
 3. Click **Скачать ZIP** — the archive mirrors the input structure; EPUB
    filenames come from `<book-title>` (Cyrillic preserved).
 4. Damaged files are repaired and marked "repaired"; hopeless ones land in
@@ -66,7 +69,8 @@ python3 fb2_batch_convert.py books.zip -o result.zip
 Options: `-o` — output path; `--keep-structure` — keep a single root folder
 of the input zip; `--include-fb2` — also include the sources next to the
 EPUBs; `-j N` — number of conversion processes (default: all cores);
-`--no-images` — text-only EPUB without images.
+`--no-images` — text-only EPUB without images; `--covers-only` — keeps
+only the cover.
 Exit code 1 if some files failed to convert.
 
 ## Differences from the original
