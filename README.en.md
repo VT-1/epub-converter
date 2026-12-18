@@ -21,6 +21,12 @@ no servers. 🚀
   web UI and the CLI
 - **Parallel conversion**: books are spread across Web Workers (browser) or
   processes (CLI, `-j` flag) — all cores engaged
+- **Lite mode for weak devices** (checkbox in the web UI): images are
+  downscaled to 1024 px on the longer side and re-encoded as JPEG
+  (quality 75%); transparent PNGs stay PNG, SVGs are untouched — for
+  image-heavy books
+- **Text-only EPUB** (the "Text only" checkbox): conversion without any
+  images — text only; in the CLI — the `--no-images` flag
 - 100% local — your books never leave your computer
 - No installs, no dependencies, no backend; works offline — just open the
   HTML file
@@ -32,6 +38,9 @@ no servers. 🚀
    **or** open the local `batch.html` file in your browser.
 2. Drag a **folder** (with subfolders), a **.zip** archive, or pick several
    **.fb2/.xml** files (the «📁 Выбрать папку» / «📄 Файлы / zip» buttons).
+   Optional checkboxes: **«📱 Слабые устройства»** (downscale and recompress
+   images) and **«📄 Только текст»** (no images); they are mutually
+   exclusive.
 3. Click **Скачать ZIP** — the archive mirrors the input structure; EPUB
    filenames come from `<book-title>` (Cyrillic preserved).
 4. Damaged files are repaired and marked "repaired"; hopeless ones land in
@@ -50,7 +59,8 @@ python3 fb2_batch_convert.py books.zip -o result.zip
 
 Options: `-o` — output path; `--keep-structure` — keep a single root folder
 of the input zip; `--include-fb2` — also include the sources next to the
-EPUBs; `-j N` — number of conversion processes (default: all cores).
+EPUBs; `-j N` — number of conversion processes (default: all cores);
+`--no-images` — text-only EPUB without images.
 Exit code 1 if some files failed to convert.
 
 ## Differences from the original
@@ -70,6 +80,11 @@ Exit code 1 if some files failed to convert.
   stored in the outer archive without re-compression (already deflated),
   jpg/png images are not re-deflated, DEFLATE level 6 instead of 9.
   Roughly 5× faster on a 20-book pack.
+- **Images with `l:href` now render**: the href is read by namespace
+  (`getAttributeNS`), not only by the qualified name `xlink:href` — in the
+  original, books using `l:href` (the overwhelming majority from Flibusta)
+  lost the `<img>` tags in chapters even though the images were present in
+  the EPUB.
 - **Three-group report**: ✓ converted / ↻ repaired / ✗ failed — the web UI
   and the CLI print the same.
 - If a zip has exactly one root folder and no files in the root, it is

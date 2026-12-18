@@ -86,6 +86,35 @@
                             📄 Файлы / zip
                         </button>
                     </div>
+                    <div
+                        class="flex gap-5 justify-center flex-wrap mt-4 text-sm text-gray-600"
+                    >
+                        <label
+                            class="inline-flex items-center gap-1.5 cursor-pointer select-none"
+                            title="Тяжёлые книги: картинки уменьшаются до 1024 px по большей стороне и пережимаются в JPEG (качество 75%). PNG с прозрачностью остаются PNG, SVG не трогается."
+                        >
+                            <input
+                                type="checkbox"
+                                id="liteImagesChk"
+                                class="w-4 h-4 accent-purple-600"
+                            />
+                            <span
+                                >📱 Слабые устройства: уменьшить и пережать
+                                картинки</span
+                            >
+                        </label>
+                        <label
+                            class="inline-flex items-center gap-1.5 cursor-pointer select-none"
+                            title="На выходе текстовый EPUB: без изображений и обложек."
+                        >
+                            <input
+                                type="checkbox"
+                                id="noImagesChk"
+                                class="w-4 h-4 accent-purple-600"
+                            />
+                            <span>📄 Только текст (без картинок)</span>
+                        </label>
+                    </div>
                     <input
                         type="file"
                         id="fileInput"
@@ -228,6 +257,19 @@
             const failList = document.getElementById("failList");
             const failCount = document.getElementById("failCount");
             const downloadBtn = document.getElementById("downloadBtn");
+            const liteImagesChk = document.getElementById("liteImagesChk");
+            const noImagesChk = document.getElementById("noImagesChk");
+
+            // Галки режимов картинок взаимоисключающие: отметка одной
+            // снимает отметку с другой (побеждает последняя нажатая).
+            // «Без картинок» подчиняет «слабые устройства» (пережимать
+            // нечего), поэтому обе одновременно не нужны.
+            liteImagesChk.addEventListener("change", () => {
+                if (liteImagesChk.checked) noImagesChk.checked = false;
+            });
+            noImagesChk.addEventListener("change", () => {
+                if (noImagesChk.checked) liteImagesChk.checked = false;
+            });
 
             // ===== Events =====
             dropZone.addEventListener("click", (e) => {
@@ -676,7 +718,7 @@
             // ===== Фаза 1: чтение, восстановление, parse, extract =====
             // (~1 мс на книгу: DOMParser доступен только в главном потоке).
             // Plain-данные (meta/chapters/binaries) — structured-clone в worker.
-            async function extractBookParts(file) {
+            async function extractBookParts(file, imgOpts) {
                 const { text, hadNul } =
                     await readFB2WithDeclaredEncoding(file);
                 const parser = new DOMParser();
@@ -701,16 +743,26 @@
                         .replace(/_+/g, " ")
                         .trim() || "Untitled";
                 const meta = extractMetadata(xmlDoc, fallbackTitle);
-                // binaries
+                // binaries (режим «только текст» — не собираем вовсе)
                 const binaries = {};
-                xmlDoc.querySelectorAll("binary[id]").forEach((b) => {
-                    const id = b.getAttribute("id");
-                    const mime = (
-                        b.getAttribute("content-type") || "image/jpeg"
-                    ).toLowerCase();
-                    const base64 = (b.textContent || "").replace(/\s+/g, "");
-                    binaries[id] = { mime, base64, ext: mimeToExt(mime) };
-                });
+                if (!(imgOpts && imgOpts.noImages)) {
+                    xmlDoc.querySelectorAll("binary[id]").forEach((b) => {
+                        const id = b.getAttribute("id");
+                        const mime = (
+                            b.getAttribute("content-type") || "image/jpeg"
+                        ).toLowerCase();
+                        const base64 = (b.textContent || "").replace(
+                            /\s+/g,
+                            "",
+                        );
+                        binaries[id] = { mime, base64, ext: mimeToExt(mime) };
+                    });
+                    // Режим «слабые устройства»: пережать и уменьшить
+                    if (imgOpts && imgOpts.lite) {
+                        for (const id of Object.keys(binaries))
+                            binaries[id] = await recompressImage(binaries[id]);
+                    }
+                }
                 const chapters = extractChapters(xmlDoc, binaries);
                 if (!chapters.length)
                     throw new Error("в FB2 не найдено ни одной контент-секции");
@@ -776,7 +828,10 @@
                     : Object.keys(binaries).map(
                           (id) => `${id}.${binaries[id].ext}`,
                       );
-                const imagesFolder = oebps.folder("images");
+                // «Только текст»: картинок нет — и папку не создаём
+                const imagesFolder = imageKeys.length
+                    ? oebps.folder("images")
+                    : null;
                 for (const name of imageKeys) {
                     let id, ext;
                     if (name.includes(".")) {
@@ -883,7 +938,7 @@
                 ].join("\n;\n");
             }
 
-            async function convertPipelined(fb2books, onProgress) {
+            async function convertPipelined(fb2books, onProgress, imgOpts) {
                 const n = fb2books.length;
                 const workersCount = Math.max(
                     1,
@@ -977,7 +1032,7 @@
                         const b = fb2books[i];
                         try {
                             partsList[i] = {
-                                parts: await extractBookParts(b.file),
+                                parts: await extractBookParts(b.file, imgOpts),
                             };
                             offerTask(i);
                         } catch (err) {
@@ -1004,6 +1059,10 @@
 
             async function processBooks(books, outZipStem) {
                 hideError();
+                const imgOpts = {
+                    lite: liteImagesChk.checked,
+                    noImages: noImagesChk.checked,
+                };
                 resultsDiv.classList.add("hidden");
                 okList.innerHTML = "";
                 repList.innerHTML = "";
@@ -1034,6 +1093,7 @@
                     ({ partsList, results } = await convertPipelined(
                         fb2books,
                         tick,
+                        imgOpts,
                     ));
                 } catch (e) {
                     // Workers недоступны — полностью последовательно
@@ -1043,7 +1103,7 @@
                         const b = fb2books[i];
                         try {
                             partsList[i] = {
-                                parts: await extractBookParts(b.file),
+                                parts: await extractBookParts(b.file, imgOpts),
                             };
                             const res = await buildEpubFromParts(
                                 partsList[i].parts,
@@ -1249,6 +1309,10 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                     case "a": {
                         const href =
                             node.getAttribute("xlink:href") ||
+                            node.getAttributeNS(
+                                "http://www.w3.org/1999/xlink",
+                                "href",
+                            ) ||
                             node.getAttribute("href") ||
                             "";
                         const safeHref = href.startsWith("#")
@@ -1258,7 +1322,12 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                     }
                     case "image": {
                         const href = (
-                            node.getAttribute("xlink:href") || ""
+                            node.getAttribute("xlink:href") ||
+                            node.getAttributeNS(
+                                "http://www.w3.org/1999/xlink",
+                                "href",
+                            ) ||
+                            ""
                         ).replace(/^#/, "");
                         if (href && binaries[href]) {
                             const ext = binaries[href].ext || "jpg";
@@ -1326,7 +1395,12 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                         html += `<hr />`;
                     } else if (tag === "image") {
                         const href = (
-                            node.getAttribute("xlink:href") || ""
+                            node.getAttribute("xlink:href") ||
+                            node.getAttributeNS(
+                                "http://www.w3.org/1999/xlink",
+                                "href",
+                            ) ||
+                            ""
                         ).replace(/^#/, "");
                         if (href && binaries[href]) {
                             const ext = binaries[href].ext || "jpg";
@@ -1435,6 +1509,84 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                 for (let i = 0; i < len; i++)
                     bytes[i] = binaryString.charCodeAt(i);
                 return bytes;
+            }
+
+            // ===== Режим «слабые устройства» =====
+            // Тяжёлые книги: картинки уменьшаются до LITE_MAX_DIM по
+            // большей стороне и пережимаются в JPEG. PNG с альфой
+            // остаются PNG (прозрачность важнее размера), SVG не
+            // трогаем (вектор — разрешение не нужен). Выход больше
+            // входа — оставляем оригинал. Работает в фазе 1 (главный
+            // поток): canvas/ImageBitmap там доступны всегда, worker
+            // трогать не нужно.
+            const LITE_MAX_DIM = 1024;
+            const LITE_JPEG_QUALITY = 0.75;
+
+            async function recompressImage(bin) {
+                if (bin.ext === "svg") return bin;
+                try {
+                    const src = base64ToUint8Array(bin.base64);
+                    const bmp = await createImageBitmap(
+                        new Blob([src], { type: bin.mime || "image/jpeg" }),
+                    );
+                    const scale = Math.min(
+                        1,
+                        LITE_MAX_DIM / Math.max(bmp.width, bmp.height),
+                    );
+                    const tw = Math.max(1, Math.round(bmp.width * scale));
+                    const th = Math.max(1, Math.round(bmp.height * scale));
+                    const canvas = document.createElement("canvas");
+                    canvas.width = tw;
+                    canvas.height = th;
+                    const ctx = canvas.getContext("2d");
+                    ctx.drawImage(bmp, 0, 0, tw, th);
+                    // Альфа: есть — остаёмся в PNG; нет — flatten на
+                    // белый и кодируем JPEG.
+                    const data = ctx.getImageData(0, 0, tw, th).data;
+                    let hasAlpha = false;
+                    for (let i = 3; i < data.length; i += 4)
+                        if (data[i] < 250) {
+                            hasAlpha = true;
+                            break;
+                        }
+                    let outBlob;
+                    if (hasAlpha) {
+                        outBlob = await new Promise((res) =>
+                            canvas.toBlob(res, "image/png"),
+                        );
+                    } else {
+                        ctx.fillStyle = "#fff";
+                        ctx.fillRect(0, 0, tw, th);
+                        ctx.drawImage(bmp, 0, 0, tw, th);
+                        outBlob = await new Promise((res) =>
+                            canvas.toBlob(res, "image/jpeg", LITE_JPEG_QUALITY),
+                        );
+                    }
+                    if (bmp.close) bmp.close();
+                    if (!outBlob) return bin;
+                    // Не раздуваем: выход не меньше входа — оригинал
+                    if (outBlob.size >= src.length) return bin;
+                    return {
+                        mime: hasAlpha ? "image/png" : "image/jpeg",
+                        base64: uint8ArrayToBase64(
+                            new Uint8Array(await outBlob.arrayBuffer()),
+                        ),
+                        ext: hasAlpha ? "png" : "jpg",
+                    };
+                } catch (e) {
+                    return bin; // картинка не декодировалась — как была
+                }
+            }
+
+            function uint8ArrayToBase64(bytes) {
+                let s = "";
+                const CH = 0x8000;
+                for (let i = 0; i < bytes.length; i += CH)
+                    s += String.fromCharCode.apply(
+                        null,
+                        bytes.subarray(i, i + CH),
+                    );
+                return btoa(s);
             }
             // Отличие от converter.html: здесь \w заменён на Unicode-классы,
             // чтобы кириллические названия не схлопывались в "book".

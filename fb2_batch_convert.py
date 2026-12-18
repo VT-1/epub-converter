@@ -11,7 +11,7 @@ FB2 → EPUB batch converter.
 
 Использование:
   fb2_batch_convert.py INPUT [-o OUTPUT.zip] [--keep-structure]
-                        [--include-fb2] [-j N]
+                        [--include-fb2] [-j N] [--no-images]
 
   INPUT            папка или zip с fb2/xml-книгами
   -o, --output     путь итогового архива (по умолчанию <вход>_epub.zip)
@@ -20,6 +20,7 @@ FB2 → EPUB batch converter.
                    с флагом структура сохраняется вместе с корневой папкой
   --include-fb2    класть в выходной zip и исходные .fb2 рядом с .epub
   -j, --jobs       число процессов конвертации (по умолчанию — все ядра)
+  --no-images      текстовый EPUB: без изображений и обложек
 """
 
 import argparse
@@ -33,6 +34,7 @@ import uuid
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -537,8 +539,9 @@ def build_content_opf(meta, manifest_items, spine_ids):
 </package>"""
 
 
-def fb2_to_epub(fb2_path: Path):
+def fb2_to_epub(fb2_path: Path, no_images=False):
     """Конвертация одного FB2 в EPUB-байты → (bytes, repaired).
+    no_images=True — текстовый EPUB без изображений.
     Бросает ValueError при ошибке."""
     raw = fb2_path.read_bytes()
     text = decode_fb2(raw)
@@ -558,7 +561,7 @@ def fb2_to_epub(fb2_path: Path):
             ) from e
     fallback_title = fb2_path.stem.replace("_", " ").strip() or "Untitled"
     meta = extract_metadata(root, fallback_title)
-    binaries = collect_binaries(root)
+    binaries = {} if no_images else collect_binaries(root)
     chapters = extract_chapters(root, binaries)
     if not chapters:
         raise ValueError("в FB2 не найдено ни одной контент-секции")
@@ -630,17 +633,17 @@ def find_books(base: Path):
     return books
 
 
-def _convert_one(book: Path):
+def _convert_one(book: Path, no_images=False):
     """Воркер: одна книга → (book, data|None, repaired, err)."""
     try:
-        data, repaired = fb2_to_epub(book)
+        data, repaired = fb2_to_epub(book, no_images)
         return (book, data, repaired, None)
     except Exception as e:  # noqa: BLE001
         return (book, None, False, str(e))
 
 
 def convert_batch(input_path: Path, output: Path, keep_structure=False,
-                  include_fb2=False, jobs=None):
+                  include_fb2=False, jobs=None, no_images=False):
     tmp = None
     if input_path.is_dir():
         base = input_path
@@ -668,9 +671,10 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
     n_workers = jobs if jobs else min(os.cpu_count() or 1, len(books))
     if n_workers > 1 and len(books) > 1:
         with ProcessPoolExecutor(max_workers=n_workers) as ex:
-            converted = list(ex.map(_convert_one, books))
+            converted = list(
+                ex.map(partial(_convert_one, no_images=no_images), books))
     else:
-        converted = [_convert_one(b) for b in books]
+        converted = [_convert_one(b, no_images) for b in books]
 
     results = {"ok": [], "fail": []}
     seen_names = set()
@@ -735,6 +739,8 @@ def main():
                     help="класть исходные .fb2 в выходной архив")
     ap.add_argument("-j", "--jobs", type=int, default=None,
                     help="число процессов конвертации (по умолчанию — все ядра)")
+    ap.add_argument("--no-images", action="store_true",
+                    help="текстовый EPUB: без изображений и обложек")
     args = ap.parse_args()
 
     input_path = Path(args.input).expanduser()
@@ -751,7 +757,8 @@ def main():
     results = convert_batch(input_path, output,
                             keep_structure=args.keep_structure,
                             include_fb2=args.include_fb2,
-                            jobs=args.jobs)
+                            jobs=args.jobs,
+                            no_images=args.no_images)
 
     ok = results["ok"]
     clean = [(s, a) for s, a, r in ok if not r]
