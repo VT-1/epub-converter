@@ -26,7 +26,6 @@ import io
 import re
 import sys
 import tempfile
-import unicodedata
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -85,23 +84,25 @@ def escape_xml(s):
 
 # ---------------------------------------------------------------- FB2 reading
 
-def read_fb2(path: Path) -> str:
+def decode_fb2(raw: bytes) -> str:
     """Декларируемую кодировку sniff-им по ASCII-прологу (как в JS-оригинале);
-    если lossless-декодирования нет — выбираем кодировку с минимумом U+FFFD
-    (cp1251/koi8-r/…). NUL-паддинг в начале отбрасывается."""
-    raw = path.read_bytes().lstrip(b"\x00")
+    если lossless-декодирования нет — выбираем кодировку с минимумом U+FFFD.
+    NUL-байты (64K-дыры от битых записей) вырезаются на уровне байтов: они
+    ломают и XML, и sniff-кодировку."""
+    raw = raw.replace(b"\x00", b"")
     head = raw[:1024].decode("ascii", errors="replace")
     m = re.search(r"encoding\s*=\s*[\"']([\w\-]+)[\"']", head, re.I)
+    declared = m.group(1).lower() if m else None
     candidates = []
-    if m:
-        candidates.append(m.group(1))
+    if declared:
+        candidates.append(declared)
     candidates += ["utf-8", "windows-1251", "koi8-r", "iso-8859-5"]
     best = None
     seen = set()
     for enc in candidates:
-        if enc.lower() in seen:
+        if enc in seen:
             continue
-        seen.add(enc.lower())
+        seen.add(enc)
         try:
             text = raw.decode(enc, errors="replace")
         except LookupError:
@@ -109,9 +110,17 @@ def read_fb2(path: Path) -> str:
         bad = text.count("\ufffd")
         if bad == 0:
             return text.lstrip("\ufeff")
+        # почти-чистая объявленная (<0.5% замен) — доверяем ей: иначе
+        # плотная koi8/cp1251-карта целиком «съест» почти-валидный utf-8
+        if declared and enc == declared and bad <= 0.005 * len(raw):
+            return text.lstrip("\ufeff")
         if best is None or bad < best[0]:
             best = (bad, text)
     return best[1].lstrip("\ufeff") if best else ""
+
+
+def read_fb2(path: Path) -> str:
+    return decode_fb2(path.read_bytes())
 
 
 # ---------------------------------------------------------------- repair
@@ -129,7 +138,7 @@ def balance_repair(t: str) -> str:
         selfclose = m.group(4) == "/"
         if selfclose:
             continue
-        keep = True
+        out.append(t[last:m.start()])
         if slash:
             idx = next(
                 (
@@ -139,15 +148,17 @@ def balance_repair(t: str) -> str:
                 ),
                 None,
             )
-            if idx is None:
-                keep = False
-            else:
+            if idx is not None:
+                # mis-nesting: сначала закрыть открытые teги ПОДНами,
+                # иначе они исчезнут молча и closer'ы «поедут»
+                for _l, orig in reversed(stack[idx + 1:]):
+                    out.append("</%s>" % orig)
+                out.append(m.group(0))
                 del stack[idx:]
+            # сиротский closer — тег дропаем (текст выше уже сохранён)
         else:
             # храним оригинальный регистр: XML case-sensitive
             stack.append((name, m.group(2)))
-        out.append(t[last:m.start()])
-        if keep:
             out.append(m.group(0))
         last = m.end()
     res = "".join(out) + t[last:]
@@ -166,6 +177,11 @@ def repair_fb2(text: str):
     отсутствует; 4) балансировка тегов."""
     t = text.lstrip("\x00\ufeff")
     repaired = False
+    # прочие C0-контрольные (кроме \t \n \r) — невалидны в XML 1.0
+    t2 = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", t)
+    if t2 != t:
+        t = t2
+        repaired = True
     if not re.match(r"\s*<\?xml", t):
         t = '<?xml version="1.0" encoding="UTF-8"?>\n' + t
         repaired = True
@@ -299,9 +315,8 @@ def serialize_section(section, binaries):
 # ---------------------------------------------------------------- FB2 → EPUB
 
 def slugify(s):
-    s = unicodedata.normalize("NFKD", s or "book")
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = re.sub(r"[^\w\s.-]+", "", s, flags=re.UNICODE)
+    # Без NFKD: «й» разложилась бы на «и»+breve, а breve срезался бы → «и»
+    s = re.sub(r"[^\w\s.-]+", "", s or "book", flags=re.UNICODE)
     s = re.sub(r"\s+", "_", s.strip())[:80]
     return s or "book"
 
@@ -387,17 +402,22 @@ def extract_chapters(root, binaries):
 
 
 def _ancestors(root, target):
-    """Все потомки root до target (для проверки вложенности)."""
-    seen = set()
+    """Id'ы истинных предков target (не visiting-порядок: preceding
+    siblings + их поддерево не предки, а именно they съели «Главу 3»
+    как «вложенную» после «Главы 2»)."""
+    parents = {}
     stack = [root]
     while stack:
         cur = stack.pop()
         for c in cur:
-            seen.add(id(c))
-            if c is target:
-                return seen
+            parents[id(c)] = id(cur)
             stack.append(c)
-    return seen
+    chain = []
+    cur = id(target)
+    while cur in parents:
+        cur = parents[cur]
+        chain.append(cur)
+    return chain
 
 
 def wrap_as_xhtml(title, body_content, lang):
@@ -477,12 +497,16 @@ def build_content_opf(meta, manifest_items, spine_ids):
 def fb2_to_epub(fb2_path: Path):
     """Конвертация одного FB2 в EPUB-байты → (bytes, repaired).
     Бросает ValueError при ошибке."""
-    text = read_fb2(fb2_path)
-    repaired = False
+    raw = fb2_path.read_bytes()
+    text = decode_fb2(raw)
+    # 64K NUL-дыра — повреждение источника: mark as repaired, даже если
+    # XML после срезки NUL well-formed
+    repaired = b"\x00" in raw
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
-        fixed, repaired = repair_fb2(text)
+        fixed, rep = repair_fb2(text)
+        repaired = repaired or rep
         try:
             root = ET.fromstring(fixed)
         except ET.ParseError as e:

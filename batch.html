@@ -393,17 +393,22 @@
 
             // ===== FB2 → EPUB (порт convertToEpub из converter.html) =====
 
-            // Чтение FB2: sniff declared encoding; еслиLossless-декодирования
-            // нет — выбираем кодировку с минимумом U+FFFD (cp1251/koi8/…).
+            // Чтение FB2: NUL-байты (64K-дыры от битых записей) вырезаются на
+            // уровне байтов; declared-кодировку sniff-им по ASCII-прологу;
+            // если lossless-декодирования нет — выбираем кодировку с минимумом
+            // U+FFFD. → {text, hadNul}
             async function readFB2WithDeclaredEncoding(file) {
                 const buf = await file.arrayBuffer();
-                const bytes = new Uint8Array(buf);
+                const all = new Uint8Array(buf);
+                const hadNul = all.includes(0);
+                const bytes = hadNul ? all.filter((b) => b !== 0) : all;
                 const headAscii = Array.from(bytes.slice(0, 1024))
                     .map((b) => String.fromCharCode(b))
                     .join("");
                 const m = headAscii.match(/encoding\s*=\s*["']([\w\-]+)["']/i);
+                const declared = m ? m[1].toLowerCase() : null;
                 const candidates = [];
-                if (m) candidates.push(m[1].toLowerCase());
+                if (declared) candidates.push(declared);
                 candidates.push("utf-8", "windows-1251", "koi8-r", "iso-8859-5");
                 let best = null;
                 for (const enc of candidates) {
@@ -414,10 +419,19 @@
                         continue; // неизвестная метка кодировки
                     }
                     const bad = (text.match(/\uFFFD/g) || []).length;
-                    if (bad === 0) return text.replace(/^\uFEFF/, "");
+                    if (bad === 0)
+                        return { text: text.replace(/^\uFEFF/, ""), hadNul };
+                    // почти-чистая объявленная (<0.5% replacements) — доверяем
+                    // ей: иначе плотная koi8/cp1251-карта «съест» почти-валидный utf-8
+                    if (
+                        declared &&
+                        enc === declared &&
+                        bad <= 0.005 * bytes.length
+                    )
+                        return { text: text.replace(/^\uFEFF/, ""), hadNul };
                     if (best === null || bad < best.bad) best = { text, bad };
                 }
-                return best ? best.text.replace(/^\uFEFF/, "") : "";
+                return { text: best ? best.text.replace(/^\uFEFF/, "") : "", hadNul };
             }
 
             // ===== Восстановление повреждённых FB2 =====
@@ -428,6 +442,15 @@
             function repairFB2Text(text) {
                 let t = text.replace(/^[\u0000\uFEFF]+/, "");
                 let repaired = false;
+                // C0-контрольные (кроме \t \n \r) невалидны в XML 1.0
+                const ctrl = t.replace(
+                    /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,
+                    "",
+                );
+                if (ctrl !== t) {
+                    t = ctrl;
+                    repaired = true;
+                }
                 if (!/^\s*<\?xml/.test(t)) {
                     t = '<?xml version="1.0" encoding="UTF-8"?>\n' + t;
                     repaired = true;
@@ -460,7 +483,7 @@
                     const name = m[2].toLowerCase();
                     const selfClose = m[4] === "/";
                     if (selfClose) continue; // <x/> — самобалансный
-                    let keep = true;
+                    out.push(t.slice(last, m.index));
                     if (slash) {
                         let idx = -1;
                         for (let i = stack.length - 1; i >= 0; i--) {
@@ -469,14 +492,21 @@
                                 break;
                             }
                         }
-                        if (idx === -1) keep = false; // сирота
-                        else stack.length = idx; // mis-nesting: Medium close
+                        if (idx !== -1) {
+                            // mis-nesting: сначала закрыть открытые
+                            // теги ПОДНами, иначе они исчезнут молча
+                            for (let i = stack.length - 1; i > idx; i--) {
+                                out.push("</" + stack[i].orig + ">");
+                            }
+                            out.push(m[0]);
+                            stack.length = idx;
+                        }
+                        // сиротский closer — тег дропаем
                     } else {
                         // храним оригинальный регистр: XML case-sensitive
                         stack.push({ lower: name, orig: m[2] });
+                        out.push(m[0]);
                     }
-                    out.push(t.slice(last, m.index));
-                    if (keep) out.push(m[0]);
                     last = m.index + m[0].length;
                 }
                 let res = out.join("") + t.slice(last);
@@ -574,17 +604,20 @@
             }
 
             async function convertBookToEpub(file) {
-                const text = await readFB2WithDeclaredEncoding(file);
+                const { text, hadNul } =
+                    await readFB2WithDeclaredEncoding(file);
                 const parser = new DOMParser();
                 const parse = (s) => parser.parseFromString(s, "text/xml");
                 let xmlDoc = parse(text);
-                let repaired = false;
+                // 64K NUL-дыра — повреждение источника: mark as repaired
+                let repaired = hadNul;
                 if (xmlDoc.querySelector("parsererror")) {
                     const fixed = repairFB2Text(text);
                     xmlDoc = parse(fixed.text);
                     repaired =
-                        fixed.repaired &&
-                        !xmlDoc.querySelector("parsererror");
+                        repaired ||
+                        (fixed.repaired &&
+                            !xmlDoc.querySelector("parsererror"));
                     if (xmlDoc.querySelector("parsererror"))
                         throw new Error("Invalid FB2/XML");
                 }
@@ -1105,11 +1138,11 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
             }
             // Отличие от converter.html: здесь \w заменён на Unicode-классы,
             // чтобы кириллические названия не схлопывались в "book".
+            // И без NFKD: «й» разложилась бы на «и»+breve, а breve
+            // срезался бы → «Ночнои_дозор» вместо «Ночной_дозор».
             function slugify(s) {
                 return (
                     (s || "book")
-                        .normalize("NFKD")
-                        .replace(/[\u0300-\u036f]/g, "")
                         .replace(/[^\p{L}\p{N}\s._-]+/gu, "")
                         .trim()
                         .replace(/\s+/g, "_")
