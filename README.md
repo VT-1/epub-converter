@@ -26,6 +26,11 @@ Runs fully client-side in your browser — fast, private, and easy to use. 🚀
 - Use directly from [GitHub Pages](https://AlekseyFadeev.github.io/epub-converter/converter.html) or offline by opening the file locally
 - **Batch mode**: drop a folder (recursively), a zip archive, or multiple
   .fb2/.xml files — get one zip back with the same folder structure
+- **Repair of damaged FB2**: 64K NUL-дыры, обрезанные хвосты, потерянный
+  `<body>`/пролог, mis-nesting — файл конвертируется и помечается
+  «восстановлено»
+- **Отчёт из трёх групп**: ✓ успешно / ↻ восстановлено / ✗ с ошибкой —
+  в web-интерфейсе и CLI
 
 ## Usage
 
@@ -41,7 +46,8 @@ Runs fully client-side in your browser — fast, private, and easy to use. 🚀
    **.fb2/.xml** files.
 3. Click **Скачать ZIP** — the archive mirrors the input structure, EPUB
    filenames come from `<book-title>` (Cyrillic preserved).
-4. Broken files are skipped and listed in the report; the batch never aborts.
+4. Повреждённые файлы восстанавливаются и помечаются «восстановлено»;
+   безнадёжные попадают в «с ошибкой» — партия не прерывается.
 
 ### CLI (без браузера)
 `fb2_batch_convert.py` — Python 3, stdlib only, no dependencies:
@@ -62,7 +68,15 @@ Exit code 1, если часть файлов не сконвертировал�
 - Имена EPUB строятся из `<book-title>` через slugify, **сохраняющим
   Unicode-буквы** (в `converter.html` `\w` — ASCII-only, и кириллические
   названия схлопывались в `book`).
-- Битые/пустые файлы пропускаются с отчётом, партия не прерывается.
+- **Повреждённые FB2 чинятся (repair-пайплайн) вместо «пропустить»**:
+  byte-level NUL-strip (дыры от сбоя записи 64 KiB), обрезанные хвосты,
+  отсутствующие `<body>`/пролог, mis-nesting closers (закрывают открытые
+  теги «сверху»), C0-контрольные; fallback кодировок по min-U+FFFD
+  (declared → utf-8 → cp1251 → koi8-r → iso-8859-5) с доверием declared
+  при ≤0.5% U+FFFD; заголовок из имени файла, если `<book-title>`
+  отсутствует. Конвертированные после repair помечаются «восстановлено».
+- **Отчёт из трёх групп**: ✓ успешно / ↻ восстановлено / ✗ с ошибкой —
+  web и CLI печатают одинаково.
 - Если в zip ровно одна корневая папка и файлов в корне нет — она
   отбрасывается (её содержимое становится корнем структуры).
 - Логика конвертации (секции→главы, `<binary>`→изображения, EPUB 3 nav/
