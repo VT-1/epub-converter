@@ -611,7 +611,10 @@ def fb2_to_epub(fb2_path: Path, no_images=False, covers_only=False):
             ) from e
     fallback_title = fb2_path.stem.replace("_", " ").strip() or "Untitled"
     meta = extract_metadata(root, fallback_title)
-    cover_id = find_cover_id(root) if covers_only else None
+    # Обложка: <coverpage><image l:href>, фолбэк — бинарь cover*.
+    # Нужна во всех режимах: в default попадает в EPUB как и другие
+    # картинки, «только обложки» оставляет лишь её.
+    cover_id = find_cover_id(root)
     if covers_only:
         binaries = collect_binaries(
             root, keep={cover_id} if cover_id else set()
@@ -661,6 +664,12 @@ def fb2_to_epub(fb2_path: Path, no_images=False, covers_only=False):
 
         if not used_images:
             used_images = {f"{bid}.{b['ext']}" for bid, b in binaries.items()}
+        # Обложка из <coverpage> — в EPUB всегда (как и другие картинки),
+        # даже если ни одна секция на неё не ссылается
+        if cover_id and cover_id in binaries:
+            used_images.add(
+                f"{cover_id}.{binaries[cover_id]['ext']}"
+            )
         for name in sorted(used_images):
             if "." in name:
                 bid, ext = name.rsplit(".", 1)
@@ -679,8 +688,9 @@ def fb2_to_epub(fb2_path: Path, no_images=False, covers_only=False):
                 epub.writestr(img_name, b["data"])
             item = {"id": f"img_{bid}", "href": f"images/{bid}.{ext}",
                     "mediaType": b["mime"]}
-            # «Только обложки»: единственный оставшийся бинарь — обложка
-            if covers_only and bid == cover_id:
+            # Обложка (из <coverpage>) — properties="cover-image",
+            # чтобы ридеры показывали её как обложку
+            if bid == cover_id:
                 item["properties"] = "cover-image"
             manifest.append(item)
 
@@ -856,8 +866,13 @@ def main():
     repaired = [(s, a) for s, a, r in ok if r]
     fail = results["fail"]
     print(
-        f"\nГотово: {len(ok)} сконвертировано "
-        f"({len(repaired)} восстановлено), {len(fail)} с ошибками"
+        f"\nГотово: {len(ok)} сконвертировано"
+        + (
+            f", из них {len(repaired)} восстановлено из повреждённого FB2"
+            if repaired
+            else ""
+        )
+        + (f". Не сконвертировано - {len(fail)}." if fail else ".")
     )
     print(f"Архив: {output} ({output.stat().st_size / 1024:.0f} КБ)")
     if clean:

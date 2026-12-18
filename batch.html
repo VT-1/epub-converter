@@ -790,37 +790,39 @@
                 let imagesRecompressed = 0;
                 let coverId = null;
                 const allBinaries = xmlDoc.querySelectorAll("binary[id]");
+                // Обложка: <coverpage><image l:href>, фолбэк — бинарь
+                // с именем cover*. Нужна во всех режимах: в default
+                // обложка попадает в EPUB как и другие картинки, режим
+                // «только обложки» оставляет лишь её.
+                const cp = xmlDoc.querySelector("coverpage image");
+                const cpHref =
+                    cp &&
+                    (cp.getAttribute("xlink:href") ||
+                        cp.getAttributeNS(
+                            "http://www.w3.org/1999/xlink",
+                            "href",
+                        ) ||
+                        "");
+                coverId = cpHref ? cpHref.replace(/^#/, "") : null;
+                if (!coverId) {
+                    for (const b of allBinaries) {
+                        if (/^cover/i.test(b.getAttribute("id"))) {
+                            coverId = b.getAttribute("id");
+                            break;
+                        }
+                    }
+                }
                 if (imgOpts && imgOpts.noImages) {
                     imagesRemoved = allBinaries.length;
                 } else {
-                    // «Только обложки»: остаётся лишь бинарь обложки —
-                    // <coverpage><image l:href="#…">, фолбэк — бинарь
-                    // с именем cover*. Обложки нет — убираем все.
-                    let only = null;
-                    if (imgOpts && imgOpts.coversOnly) {
-                        const cp = xmlDoc.querySelector("coverpage image");
-                        const href =
-                            cp &&
-                            (cp.getAttribute("xlink:href") ||
-                                cp.getAttributeNS(
-                                    "http://www.w3.org/1999/xlink",
-                                    "href",
-                                ) ||
-                                "");
-                        only = href ? href.replace(/^#/, "") : null;
-                        if (!only) {
-                            for (const b of allBinaries) {
-                                if (/^cover/i.test(b.getAttribute("id"))) {
-                                    only = b.getAttribute("id");
-                                    break;
-                                }
-                            }
-                        }
-                        coverId = only;
-                    }
+                    // «Только обложки»: остаются лишь картинки обложки
                     allBinaries.forEach((b) => {
                         const id = b.getAttribute("id");
-                        if (imgOpts && imgOpts.coversOnly && id !== only) {
+                        if (
+                            imgOpts &&
+                            imgOpts.coversOnly &&
+                            id !== coverId
+                        ) {
                             imagesRemoved++;
                             return;
                         }
@@ -918,6 +920,18 @@
                     : Object.keys(binaries).map(
                           (id) => `${id}.${binaries[id].ext}`,
                       );
+                // Обложка из <coverpage> — в EPUB всегда (как и другие
+                // картинки), даже если ни одна секция на неё не ссылается
+                if (
+                    parts.coverId &&
+                    binaries[parts.coverId] &&
+                    !imageKeys.includes(
+                        `${parts.coverId}.${binaries[parts.coverId].ext}`,
+                    )
+                )
+                    imageKeys.push(
+                        `${parts.coverId}.${binaries[parts.coverId].ext}`,
+                    );
                 // «Только текст»: картинок нет — и папку не создаём
                 const imagesFolder = imageKeys.length
                     ? oebps.folder("images")
@@ -944,8 +958,9 @@
                         id: `img_${id}`,
                         href: `images/${id}.${ext}`,
                         mediaType: bin.mime,
-                        // «Только обложки»: единственный оставшийся
-                        // бинарь — обложка
+                        // Обложка (из <coverpage>) —
+                        // properties="cover-image", чтобы ридеры
+                        // показывали её как обложку
                         ...(id === parts.coverId
                             ? { properties: "cover-image" }
                             : {}),
@@ -1366,7 +1381,12 @@
                 };
                 downloadBtn.classList.remove("hidden");
 
-                // Три группы: чисто / восстановлено / ошибки.
+                // .fb2.zip без FB2 внутри — ранние ошибки (паритет с CLI);
+                // мерджим ДО расчёта summary, чтобы «Не сконвертировано»
+                // их учитывало
+                fail.unshift(...zipFailEarly);
+
+                // Три группы: чисто / восстановленные / ошибки.
                 // Группы непересекающиеся (parity с CLI): «✓ Успешно» —
                 // конвертации без восстановления; восстановленные живут
                 // только в «↻». В summary «из них N восстановлено» —
@@ -1378,7 +1398,9 @@
                     (repairedCount
                         ? `, из них ${repairedCount} восстановлено из повреждённого FB2`
                         : "") +
-                    (fail.length ? `, ${fail.length} с ошибками` : "");
+                    (fail.length
+                        ? `. Не сконвертировано - ${fail.length}.`
+                        : ".");
                 okCount.textContent = clean.length;
                 clean.forEach((o) => {
                     const li = document.createElement("li");
@@ -1395,8 +1417,6 @@
                 });
                 repGroup.classList.toggle("hidden", !repairedCount);
 
-                // .fb2.zip без FB2 внутри — ранние ошибки (паритет с CLI)
-                fail.unshift(...zipFailEarly);
                 failCount.textContent = fail.length;
                 fail.forEach((f) => {
                     const li = document.createElement("li");
