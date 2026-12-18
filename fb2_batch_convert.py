@@ -384,7 +384,9 @@ def serialize_section(section, binaries):
 
 _PAREN_RE = re.compile(r"\s*\(([^)]*)\)")
 _TRANS_START_RE = re.compile(r"^(пер|перевод|под\s*ред)\b", re.I)
-_NUM_PREFIX_RE = re.compile(r"^(\d{1,4})[.)]")
+# Номер может быть составным: «7.1.», «1.2.3.» — \d{1,4} цепляет только
+# первую часть, «.1» терялась («7.1. Книга» → «7. Книга»)
+_NUM_PREFIX_RE = re.compile(r"^(\d{1,4}(?:\.\d+)*)[.)]")
 
 
 def strip_translation_note(title):
@@ -823,10 +825,12 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
         for book, data, repaired, removed, err in converted:
             rel_dir = book.parent.relative_to(base)
             arc_dir = rel_dir  # samaya structura papok
-            base_title = strip_translation_note(
-                _title_of(book) or fallback_name(book)
+            base_title = slugify(
+                strip_translation_note(
+                    _title_of(book) or fallback_name(book)
+                )
             )
-            # Номер из имени файла («01. …») — сохраняется в EPUB-имени
+            # Номер из имени файла («01. …», «7.1. …») — в EPUB-имя
             epub_base = with_number_prefix(book.stem, base_title)
             epub_name = f"{epub_base}.epub"
             # дедупликация имён в одной папке

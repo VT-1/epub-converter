@@ -1878,10 +1878,12 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                 return out || t;
             }
 
-            // Номер из имени файла («01. Стража…») — в EPUB-имя:
-            // порядок партии виден в библиотеке ридера
+            // Номер из имени файла («01. Стража…», «7.1. Книга…») —
+            // в EPUB-имя: порядок партии виден в библиотеке ридера.
+            // Составной номер: \d{1,4} один цепляет только «7» и
+            // «.1» терялась — (?:\.\d+)* берёт всю нумерацию
             function withNumberPrefix(srcStem, name) {
-                const m = /^(\d{1,4})[.)]/.exec(srcStem || "");
+                const m = /^(\d{1,4}(?:\.\d+)*)[.)]/.exec(srcStem || "");
                 if (!m || name.startsWith(m[1])) return name;
                 return `${m[1]}. ${name}`;
             }
