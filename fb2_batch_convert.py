@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""
+FB2 → EPUB batch converter.
+
+Порт пакетного режима конвертера https://alekseyfadeev.github.io/epub-converter/
+на Python (только stdlib). Логика ONE-TO-ONE с оригиналом (разбиение по
+секциям, binary-изображения, EPUB 3 nav/content.opf), добавлен батч-режим:
+
+  Вход:  папка (рекурсивно) или .zip-архив с .fb2/.xml файлами.
+  Выход: zip-архив с .epub, разложенными по той же структуре папок.
+
+Использование:
+  fb2_batch_convert.py INPUT [-o OUTPUT.zip] [--keep-structure]
+
+  INPUT            папка или zip с fb2/xml-книгами
+  -o, --output     путь итогового архива (по умолчанию <вход>_epub.zip)
+  --keep-structure если в zip ровно одна корневая папка, по умолчанию она
+                   отбрасывается (её содержимое становится корнем);
+                   с флагом структура сохраняется вместе с корневой папкой
+  --include-fb2    класть в выходной zip и исходные .fb2 рядом с .epub
+"""
+
+import argparse
+import base64
+import io
+import re
+import sys
+import tempfile
+import unicodedata
+import uuid
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+XLINK = "http://www.w3.org/1999/xlink"
+
+STYLES_CSS = """@charset "UTF-8";
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", "Liberation Sans", Arial, "Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji"; line-height: 1.6; padding: 1rem; }
+h1,h2,h3 { line-height: 1.25; }
+h1 { font-size: 1.6rem; margin: 1rem 0 .5rem; }
+h2 { font-size: 1.4rem; margin: 1rem 0 .5rem; }
+h3 { font-size: 1.2rem; margin: .8rem 0 .4rem; }
+p { margin: .6rem 0; }
+blockquote { margin: .8rem 1rem; padding-left: .8rem; border-left: 3px solid #ccc; }
+.poem { margin: .8rem 0; }
+.stanza { margin: .6rem 0; }
+img { max-width: 100%; height: auto; }
+hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }"""
+
+# ---------------------------------------------------------------- XML helpers
+
+def ln(tag):
+    """Local name of an ElementTree tag (strips {namespace})."""
+    if "}" in tag:
+        return tag.split("}", 1)[1]
+    return tag
+
+
+def children(el, name):
+    """Direct children with the given local name."""
+    return [c for c in el if ln(c.tag) == name]
+
+
+def descendants(el, name):
+    """All descendants (any depth) with the given local name."""
+    return [c for c in el.iter() if c is not el and ln(c.tag) == name]
+
+
+def deep_text(el):
+    """Visible concatenated text (аналог JS textContentDeep)."""
+    return "".join(el.itertext())
+
+
+def escape_xml(s):
+    return (
+        (s or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+    )
+
+
+# ---------------------------------------------------------------- FB2 reading
+
+def read_fb2(path: Path) -> str:
+    """Декларируемую кодировку sniff-им по ASCII-прологу (как в JS-оригинале)."""
+    raw = path.read_bytes()
+    head = raw[:1024].decode("ascii", errors="replace")
+    m = re.search(r"encoding\s*=\s*[\"']([\w\-]+)[\"']", head, re.I)
+    enc = (m.group(1) if m else "utf-8").lower()
+    for candidate in (enc, "utf-8", "windows-1251", "cp1251"):
+        try:
+            return raw.decode(candidate)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def mime_to_ext(mime: str) -> str:
+    if not mime:
+        return "jpg"
+    for needle, ext in (
+        ("jpeg", "jpg"), ("jpg", "jpg"), ("png", "png"),
+        ("gif", "gif"), ("svg", "svg"), ("webp", "webp"),
+    ):
+        if needle in mime:
+            return ext
+    return "bin"
+
+
+# ---------------------------------------------------------------- serialization
+
+def serialize_inline(el, binaries):
+    """Конвертация inline-тегов FB2 в XHTML (порт JS serializeInline).
+
+    В ElementTree текст хранится в el.text / child.tail, а не как отдельные
+    узлы — учитываем это явно."""
+    if isinstance(el, str):
+        return escape_xml(el)
+    out = [escape_xml(el.text or "")]
+    for child in el:
+        out.append(serialize_inline(child, binaries))
+        out.append(escape_xml(child.tail or ""))
+    inner = "".join(out)
+    tag = ln(el.tag)
+    if tag == "emphasis":
+        return f"<em>{inner}</em>"
+    if tag == "strong":
+        return f"<strong>{inner}</strong>"
+    if tag == "code":
+        return f"<code>{inner}</code>"
+    if tag == "sub":
+        return f"<sub>{inner}</sub>"
+    if tag == "sup":
+        return f"<sup>{inner}</sup>"
+    if tag == "strikethrough":
+        return f"<s>{inner}</s>"
+    if tag == "a":
+        href = el.get(f"{{{XLINK}}}href") or el.get("href") or ""
+        if not href.startswith("#"):
+            href = escape_xml(href)
+        return f'<a href="{escape_xml(href)}">{inner or escape_xml(deep_text(el))}</a>'
+    if tag == "image":
+        href = (el.get(f"{{{XLINK}}}href") or "").lstrip("#")
+        if href and href in binaries:
+            ext = binaries[href]["ext"]
+            return f'<img alt="" src="images/{href}.{ext}" />'
+        return ""
+    return inner  # неизвестные inline — сохраняем текст
+
+
+def serialize_section(section, binaries):
+    """Блочные теги FB2 → XHTML (порт JS serializeSectionToXHTML)."""
+    html = []
+    title_node = next((c for c in children(section, "title")), None)
+    if title_node is not None:
+        ps = descendants(title_node, "p")
+        if ps:
+            t = " ".join(serialize_inline(p, binaries) for p in ps)
+        else:
+            t = escape_xml(deep_text(title_node).strip())
+        html.append(f"<h2>{t}</h2>")
+
+    for node in section:
+        tag = ln(node.tag)
+        if tag == "title":
+            continue
+        if tag == "p":
+            html.append(f"<p>{serialize_inline(node, binaries)}</p>")
+        elif tag == "subtitle":
+            html.append(f"<h3>{serialize_inline(node, binaries)}</h3>")
+        elif tag == "epigraph":
+            inner = "".join(
+                serialize_inline(p, binaries) for p in descendants(node, "p")
+            )
+            html.append(f"<blockquote>{inner}</blockquote>")
+        elif tag == "cite":
+            inner = serialize_inline(node, binaries)
+            html.append(f"<blockquote>{inner}</blockquote>")
+        elif tag == "poem":
+            html.append('<div class="poem">')
+            ptitle = next((c for c in children(node, "title")), None)
+            if ptitle is not None:
+                html.append(f"<h3>{serialize_inline(ptitle, binaries)}</h3>")
+            for st in children(node, "stanza"):
+                html.append('<div class="stanza">')
+                for v in children(st, "v"):
+                    html.append(f"<div>{serialize_inline(v, binaries)}</div>")
+                html.append("</div>")
+            author = next((c for c in children(node, "text-author")), None)
+            if author is not None:
+                html.append(
+                    f'<div class="text-right italic">'
+                    f"{serialize_inline(author, binaries)}</div>"
+                )
+            html.append("</div>")
+        elif tag == "empty-line":
+            html.append("<hr />")
+        elif tag == "image":
+            href = (node.get(f"{{{XLINK}}}href") or "").lstrip("#")
+            if href and href in binaries:
+                ext = binaries[href]["ext"]
+                html.append(f'<p><img alt="" src="images/{href}.{ext}" /></p>')
+        elif tag == "section":
+            html.append(serialize_section(node, binaries))
+        else:
+            html.append(f"<p>{serialize_inline(node, binaries)}</p>")
+    return "".join(html) or "<p></p>"
+
+
+# ---------------------------------------------------------------- FB2 → EPUB
+
+def slugify(s):
+    s = unicodedata.normalize("NFKD", s or "book")
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^\w\s.-]+", "", s, flags=re.UNICODE)
+    s = re.sub(r"\s+", "_", s.strip())[:80]
+    return s or "book"
+
+
+def collect_binaries(root):
+    binaries = {}
+    for b in root.iter():
+        bid = b.get("id")
+        if ln(b.tag) == "binary" and bid:
+            mime = (b.get("content-type") or "image/jpeg").lower()
+            data = re.sub(r"\s+", "", b.text or "")
+            binaries[bid] = {
+                "mime": mime,
+                "data": base64.b64decode(data),
+                "ext": mime_to_ext(mime),
+            }
+    return binaries
+
+
+def extract_metadata(root):
+    title_info = next((e for e in root.iter() if ln(e.tag) == "title-info"), None)
+    title, author, lang, date = "Untitled", "Unknown Author", "en", ""
+    if title_info is not None:
+        bt = next((e for e in title_info.iter() if ln(e.tag) == "book-title"), None)
+        if bt is not None and (bt.text or "").strip():
+            title = bt.text.strip()
+        ae = next((e for e in children(title_info, "author")), None)
+        if ae is not None:
+            parts = []
+            for sub in ("first-name", "middle-name", "last-name"):
+                n = next((e for e in children(ae, sub)), None)
+                if n is not None and (n.text or "").strip():
+                    parts.append(n.text.strip())
+            if parts:
+                author = " ".join(parts)
+        le = next(
+            (e for e in title_info.iter() if ln(e.tag) in ("lang", "src-lang")),
+            None,
+        )
+        if le is not None and (le.text or "").strip():
+            lang = le.text.strip()
+        de = next((e for e in children(title_info, "date")), None)
+        if de is not None:
+            date = de.get("value") or (de.text or "").strip()
+    return {"title": title, "author": author, "lang": lang, "date": date}
+
+
+def extract_chapters(root, binaries):
+    """Секции → главы (порт JS convertToEpub: body>section, fallback-логика)."""
+    chapters = []
+    pushed = set()  # id() — чтобы не дублировать вложенные секции
+
+    def push(section):
+        pushed.add(id(section))
+        n = len(chapters) + 1
+        title_node = next((c for c in children(section, "title")), None)
+        chap_title = deep_text(title_node).strip() if title_node is not None else ""
+        chapters.append({
+            "id": f"ch{n}",
+            "title": chap_title or f"Chapter {n}",
+            "content": serialize_section(section, binaries),
+        })
+
+    bodies = [e for e in root.iter() if ln(e.tag) == "body"]
+    if bodies:
+        for body in bodies:
+            sections = children(body, "section")
+            if sections:
+                for sec in sections:
+                    if id(sec) not in pushed:
+                        push(sec)
+            elif id(body) not in pushed:
+                push(body)
+    else:
+        for sec in root.iter():
+            if ln(sec.tag) == "section" and id(sec) not in pushed:
+                # пропускаем секции, вложенные в уже добавленную (иначе дубли)
+                if any(a in pushed for a in _ancestors(root, sec)):
+                    continue
+                push(sec)
+    return chapters
+
+
+def _ancestors(root, target):
+    """Все потомки root до target (для проверки вложенности)."""
+    seen = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        for c in cur:
+            seen.add(id(c))
+            if c is target:
+                return seen
+            stack.append(c)
+    return seen
+
+
+def wrap_as_xhtml(title, body_content, lang):
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{escape_xml(lang)}" lang="{escape_xml(lang)}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{escape_xml(title)}</title>
+  <link rel="stylesheet" type="text/css" href="styles.css" />
+</head>
+<body>
+  <h1>{escape_xml(title)}</h1>
+  {body_content}
+</body>
+</html>"""
+
+
+def build_nav_xhtml(book_title, chapters, lang):
+    lis = "\n".join(
+        f'<li><a href="chapter-{i + 1}.xhtml">{escape_xml(ch["title"])}</a></li>'
+        for i, ch in enumerate(chapters)
+    )
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{escape_xml(lang)}" lang="{escape_xml(lang)}">
+<head>
+  <meta charset="UTF-8" />
+  <title>Table of Contents</title>
+  <link rel="stylesheet" type="text/css" href="styles.css" />
+</head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h2>{escape_xml(book_title)}</h2>
+    <ol>
+      {lis}
+    </ol>
+  </nav>
+</body>
+</html>"""
+
+
+def build_content_opf(meta, manifest_items, spine_ids):
+    uid = "urn:uuid:" + str(uuid.uuid4())
+    lang = (meta["lang"] or "en").lower()
+    manifest_xml = "\n      ".join(
+        f'<item id="{escape_xml(it["id"])}" href="{escape_xml(it["href"])}"'
+        f' media-type="{escape_xml(it["mediaType"])}"'
+        + (f' properties="{escape_xml(it["properties"])}"' if it.get("properties") else "")
+        + " />"
+        for it in manifest_items
+    )
+    spine_xml = "\n      ".join(
+        f'<itemref idref="{escape_xml(i)}" />' for i in spine_ids
+    )
+    modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="pub-id" version="3.0" xml:lang="{escape_xml(lang)}">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="pub-id">{escape_xml(uid)}</dc:identifier>
+    <dc:title>{escape_xml(meta["title"] or "Untitled")}</dc:title>
+    <dc:language>{escape_xml(lang)}</dc:language>
+    <dc:creator>{escape_xml(meta["author"] or "Unknown Author")}</dc:creator>
+    <dc:date>{escape_xml(meta["date"] or modified[:10])}</dc:date>
+    <meta property="dcterms:modified">{modified}</meta>
+  </metadata>
+  <manifest>
+      {manifest_xml}
+  </manifest>
+  <spine>
+      {spine_xml}
+  </spine>
+</package>"""
+
+
+def fb2_to_epub(fb2_path: Path) -> bytes:
+    """Конвертация одного FB2 в EPUB-байты. Бросает ValueError при ошибке."""
+    text = read_fb2(fb2_path)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        raise ValueError(f"невалидный XML: {e}") from e
+
+    meta = extract_metadata(root)
+    binaries = collect_binaries(root)
+    chapters = extract_chapters(root, binaries)
+    if not chapters:
+        raise ValueError("в FB2 не найдено ни одной контент-секции")
+
+    lang = (meta["lang"] or "en").lower()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as epub:
+        epub.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip",
+                      compress_type=zipfile.ZIP_STORED)
+        epub.writestr("META-INF/container.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<container version="1.0"\n'
+            '  xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
+            "  <rootfiles>\n"
+            '    <rootfile full-path="OEBPS/content.opf"\n'
+            '              media-type="application/oebps-package+xml" />\n'
+            "  </rootfiles>\n"
+            "</container>")
+        epub.writestr("OEBPS/styles.css", STYLES_CSS)
+
+        manifest = [{"id": "css", "href": "styles.css", "mediaType": "text/css"}]
+        spine = []
+        used_images = set()
+        for idx, ch in enumerate(chapters):
+            filename = f"chapter-{idx + 1}.xhtml"
+            epub.writestr(f"OEBPS/{filename}",
+                          wrap_as_xhtml(ch["title"], ch["content"], lang))
+            manifest.append({"id": ch["id"], "href": filename,
+                             "mediaType": "application/xhtml+xml"})
+            spine.append(ch["id"])
+            for m in re.finditer(r'src="images/([^"]+)"', ch["content"]):
+                used_images.add(m.group(1))
+
+        if not used_images:
+            used_images = {f"{bid}.{b['ext']}" for bid, b in binaries.items()}
+        for name in sorted(used_images):
+            if "." in name:
+                bid, ext = name.rsplit(".", 1)
+            else:
+                bid, ext = name, binaries.get(name, {}).get("ext", "jpg")
+            b = binaries.get(bid)
+            if not b:
+                continue
+            epub.writestr(f"OEBPS/images/{bid}.{ext}", b["data"])
+            manifest.append({"id": f"img_{bid}", "href": f"images/{bid}.{ext}",
+                             "mediaType": b["mime"]})
+
+        epub.writestr("OEBPS/nav.xhtml", build_nav_xhtml(meta["title"], chapters, lang))
+        manifest.append({"id": "nav", "href": "nav.xhtml",
+                         "mediaType": "application/xhtml+xml",
+                         "properties": "nav"})
+        epub.writestr("OEBPS/content.opf", build_content_opf(meta, manifest, spine))
+    return buf.getvalue()
+
+# ---------------------------------------------------------------- batch driver
+
+def find_books(base: Path):
+    books = []
+    for p in sorted(base.rglob("*")):
+        if p.is_file() and p.suffix.lower() in (".fb2", ".xml"):
+            books.append(p)
+    return books
+
+
+def convert_batch(input_path: Path, output: Path, keep_structure=False,
+                  include_fb2=False):
+    tmp = None
+    if input_path.is_dir():
+        base = input_path
+        root_name = input_path.name
+    elif zipfile.is_zipfile(input_path):
+        tmp = tempfile.TemporaryDirectory(prefix="fb2batch-")
+        with zipfile.ZipFile(input_path) as zf:
+            zf.extractall(tmp.name)
+        base = Path(tmp.name)
+        # если в архиве ровно одна корневая папка и нет файлов — входим в неё
+        entries = list(base.iterdir())
+        if (len(entries) == 1 and entries[0].is_dir()
+                and not keep_structure):
+            base = entries[0]
+        root_name = base.name
+    else:
+        raise SystemExit(f"Вход не папка и не zip: {input_path}")
+
+    books = find_books(base)
+    if not books:
+        raise SystemExit(f"В {input_path} не найдено ни одного .fb2/.xml файла")
+
+    results = {"ok": [], "fail": []}
+    seen_names = set()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as out:
+        for book in books:
+            rel_dir = book.parent.relative_to(base)
+            arc_dir = rel_dir  # samaya structura papok
+            epub_name = slugify(_title_of(book) or book.stem) + ".epub"
+            # дедупликация имён в одной папке
+            key = (arc_dir, epub_name)
+            n = 2
+            while key in seen_names:
+                epub_name = f"{slugify(_title_of(book) or book.stem)}_{n}.epub"
+                key = (arc_dir, epub_name)
+                n += 1
+            seen_names.add(key)
+            arcname = str(arc_dir / epub_name) if str(arc_dir) != "." else epub_name
+            try:
+                data = fb2_to_epub(book)
+                out.writestr(arcname, data)
+                if include_fb2:
+                    fb2_rel = str(arc_dir / book.name) if str(arc_dir) != "." else book.name
+                    out.write(book, fb2_rel)
+                results["ok"].append((str(book.relative_to(base)), arcname))
+            except Exception as e:  # noqa: BLE001
+                results["fail"].append((str(book.relative_to(base)), str(e)))
+                print(f"  [!] {book.relative_to(base)}: {e}", file=sys.stderr)
+
+    if tmp:
+        tmp.cleanup()
+    return results
+
+
+_titles_cache = {}
+
+
+def _title_of(book: Path):
+    """Быстрый заголовок для имени файла (кэшируется на путь)."""
+    if book in _titles_cache:
+        return _titles_cache[book]
+    t = None
+    try:
+        text = read_fb2(book)
+        m = re.search(r"<book-title[^>]*>([^<]+)</book-title>", text)
+        if m:
+            t = m.group(1).strip()
+    except Exception:  # noqa: BLE001
+        pass
+    _titles_cache[book] = t
+    return t
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Пакетный FB2 → EPUB конвертер")
+    ap.add_argument("input", help="папка или zip с .fb2/.xml")
+    ap.add_argument("-o", "--output", help="путь итогового .zip")
+    ap.add_argument("--keep-structure", action="store_true",
+                    help="не отбрасывать единственную корневую папку во входном zip")
+    ap.add_argument("--include-fb2", action="store_true",
+                    help="класть исходные .fb2 в выходной архив")
+    args = ap.parse_args()
+
+    input_path = Path(args.input).expanduser()
+    if not input_path.exists():
+        raise SystemExit(f"Нет такого пути: {input_path}")
+
+    if args.output:
+        output = Path(args.output).expanduser()
+    elif input_path.is_dir():
+        output = input_path.parent / f"{input_path.name}_epub.zip"
+    else:
+        output = input_path.with_name(f"{input_path.stem}_epub.zip")
+
+    results = convert_batch(input_path, output,
+                            keep_structure=args.keep_structure,
+                            include_fb2=args.include_fb2)
+
+    print(f"\nГотово: {len(results['ok'])} сконвертировано, "
+          f"{len(results['fail'])} с ошибками")
+    print(f"Архив: {output} ({output.stat().st_size / 1024:.0f} КБ)")
+    for src, arc in results["ok"]:
+        print(f"  [ok] {src} -> {arc}")
+    for src, err in results["fail"]:
+        print(f"  [!!] {src}: {err}")
+    return 0 if not results["fail"] else 1
+
+
+if __name__ == "__main__":
+    main()

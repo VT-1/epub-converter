@@ -1,0 +1,983 @@
+<!doctype html>
+<html lang="ru">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>FB2 → EPUB Batch Converter</title>
+        <script src="https://cdn.tailwindcss.com"></script>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+        <style>
+            @keyframes slideUp {
+                from {
+                    transform: translateY(10px);
+                    opacity: 0;
+                }
+                to {
+                    transform: translateY(0);
+                    opacity: 1;
+                }
+            }
+            .slide-up {
+                animation: slideUp 0.3s ease-out;
+            }
+            .gradient-bg {
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            }
+            .glass-effect {
+                background: rgba(255, 255, 255, 0.95);
+                backdrop-filter: blur(10px);
+                border: 1px solid rgba(255, 255, 255, 0.2);
+            }
+        </style>
+    </head>
+    <body class="min-h-screen gradient-bg flex items-center justify-center p-4">
+        <div class="w-full max-w-2xl">
+            <!-- Header -->
+            <div class="text-center mb-8 slide-up">
+                <h1 class="text-4xl font-bold text-white mb-2">
+                    FB2 → EPUB Batch Converter
+                </h1>
+                <p class="text-purple-100">
+                    Целые папки (с подпапками) или zip-архив → один zip с
+                    EPUB, разложенными по той же структуре
+                </p>
+                <p class="text-purple-200 text-sm mt-1">
+                    <a href="converter.html" class="underline hover:text-white"
+                        >← Single-file converter</a
+                    >
+                    · fork of
+                    <a
+                        href="https://github.com/AlekseyFadeev/epub-converter"
+                        class="underline hover:text-white"
+                        >AlekseyFadeev/epub-converter</a
+                    >
+                </p>
+            </div>
+
+            <!-- Main Container -->
+            <div class="glass-effect rounded-2xl shadow-2xl p-8 slide-up">
+                <!-- Drop Zone -->
+                <div
+                    id="dropZone"
+                    class="border-3 border-dashed border-purple-300 rounded-xl p-10 text-center hover:border-purple-500 transition-all duration-300 cursor-pointer bg-gradient-to-br from-purple-50 to-pink-50"
+                >
+                    <svg
+                        class="mx-auto h-14 w-14 text-purple-400 mb-3"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                    >
+                        <path
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            stroke-width="2"
+                            d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
+                        />
+                    </svg>
+                    <p class="text-lg font-semibold text-gray-700 mb-2">
+                        Перетащите папку, zip-архив или несколько .fb2 файлов
+                    </p>
+                    <p class="text-sm text-gray-500 mb-4">
+                        или нажмите, чтобы выбрать
+                    </p>
+                    <button
+                        type="button"
+                        class="bg-purple-600 text-white px-6 py-2 rounded-full hover:bg-purple-700 transition-colors font-medium"
+                    >
+                        Выбрать
+                    </button>
+                    <input
+                        type="file"
+                        id="fileInput"
+                        accept=".fb2,.xml,.zip"
+                        multiple
+                        class="hidden"
+                    />
+                    <input
+                        type="file"
+                        id="dirInput"
+                        webkitdirectory
+                        directory
+                        class="hidden"
+                    />
+                    <p class="text-xs text-gray-400 mt-4">
+                        Кнопка «Выбрать» — файлы/архив; папку можно перетащить
+                        прямо в зону или выбрать кнопкой
+                        <button
+                            type="button"
+                            id="dirBtn"
+                            class="underline text-purple-500"
+                        >
+                            папку
+                        </button>
+                    </p>
+                </div>
+
+                <!-- Progress -->
+                <div id="progressContainer" class="hidden mt-6">
+                    <div
+                        class="w-full bg-purple-100 rounded-full h-3 overflow-hidden"
+                    >
+                        <div
+                            id="progressBar"
+                            class="bg-purple-600 h-3 rounded-full transition-all duration-300"
+                            style="width: 0%"
+                        ></div>
+                    </div>
+                    <p
+                        id="progressText"
+                        class="text-center text-sm text-gray-600 mt-2"
+                    >
+                        0%
+                    </p>
+                </div>
+
+                <!-- Error -->
+                <div
+                    id="errorMessage"
+                    class="hidden mt-6 p-4 bg-red-50 rounded-lg border border-red-200"
+                >
+                    <p id="errorText" class="text-red-700 text-sm"></p>
+                </div>
+
+                <!-- Results -->
+                <div id="results" class="hidden mt-6">
+                    <div
+                        id="summary"
+                        class="p-4 rounded-lg border text-sm font-medium"
+                    ></div>
+                    <ul
+                        id="okList"
+                        class="mt-3 max-h-56 overflow-y-auto text-xs text-green-700 space-y-1 p-3 bg-green-50 rounded-lg border border-green-200"
+                    ></ul>
+                    <ul
+                        id="failList"
+                        class="mt-3 max-h-40 overflow-y-auto text-xs text-red-700 space-y-1 p-3 bg-red-50 rounded-lg border border-red-200"
+                    ></ul>
+                    <div class="text-center mt-5">
+                        <a
+                            id="downloadBtn"
+                            class="inline-block bg-purple-600 text-white px-8 py-3 rounded-full hover:bg-purple-700 transition-colors font-semibold shadow-lg"
+                            download
+                        >
+                            Скачать ZIP
+                        </a>
+                    </div>
+                </div>
+            </div>
+
+            <p class="text-center text-purple-200 text-xs mt-6">
+                Всё считается в браузере — книги никуда не отправляются.
+                <br />
+                CLI-версия: <code>fb2_batch_convert.py</code> (папка/zip →
+                zip, без зависимостей).
+            </p>
+        </div>
+
+        <script>
+            // ===== Batch state =====
+            let outBlob = null;
+
+            const dropZone = document.getElementById("dropZone");
+            const fileInput = document.getElementById("fileInput");
+            const dirInput = document.getElementById("dirInput");
+            const dirBtn = document.getElementById("dirBtn");
+            const progressContainer =
+                document.getElementById("progressContainer");
+            const progressBar = document.getElementById("progressBar");
+            const progressText = document.getElementById("progressText");
+            const errorMessage = document.getElementById("errorMessage");
+            const errorText = document.getElementById("errorText");
+            const resultsDiv = document.getElementById("results");
+            const summaryDiv = document.getElementById("summary");
+            const okList = document.getElementById("okList");
+            const failList = document.getElementById("failList");
+            const downloadBtn = document.getElementById("downloadBtn");
+
+            // ===== Events =====
+            dropZone.addEventListener("click", (e) => {
+                if (e.target === dirBtn) return;
+                fileInput.click();
+            });
+            dirBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                dirInput.click();
+            });
+            dropZone.addEventListener("dragover", (e) => {
+                e.preventDefault();
+                dropZone.classList.remove("border-purple-300");
+                dropZone.classList.add("border-purple-500", "bg-purple-100");
+            });
+            dropZone.addEventListener("dragleave", (e) => {
+                e.preventDefault();
+                dropZone.classList.add("border-purple-300");
+                dropZone.classList.remove("border-purple-500", "bg-purple-100");
+            });
+            dropZone.addEventListener("drop", async (e) => {
+                e.preventDefault();
+                dropZone.classList.add("border-purple-300");
+                dropZone.classList.remove("border-purple-500", "bg-purple-100");
+                const dt = e.dataTransfer;
+                // Folder(s) via webkitGetAsEntry?
+                const entries = [];
+                if (dt.items) {
+                    for (const it of dt.items) {
+                        if (it.kind === "file" && it.webkitGetAsEntry) {
+                            const entry = it.webkitGetAsEntry();
+                            if (entry) entries.push(entry);
+                        }
+                    }
+                }
+                if (entries.length) {
+                    const books = [];
+                    for (const entry of entries) {
+                        books.push(...(await traverseEntry(entry)));
+                    }
+                    await processBooks(books, folderNameForOutput(entries));
+                } else if (dt.files && dt.files.length) {
+                    handleFiles(Array.from(dt.files));
+                }
+            });
+            fileInput.addEventListener("change", () => {
+                if (fileInput.files.length)
+                    handleFiles(Array.from(fileInput.files));
+            });
+            dirInput.addEventListener("change", async () => {
+                const files = Array.from(dirInput.files);
+                if (!files.length) return;
+                // webkitRelativePath = "Folder/sub/file.fb2"
+                const books = files.map((f) => ({
+                    path: f.webkitRelativePath || f.name,
+                    file: f,
+                }));
+                await processBooks(books, files[0].webkitRelativePath
+                    ? files[0].webkitRelativePath.split("/")[0]
+                    : "books");
+            });
+
+            // ===== Input collection =====
+            function folderNameForOutput(entries) {
+                if (entries.length === 1 && entries[0].directory)
+                    return entries[0].name;
+                return "books";
+            }
+
+            async function traverseEntry(entry) {
+                if (entry.isFile) {
+                    const file = await new Promise((res, rej) =>
+                        entry.file(res, rej),
+                    );
+                    return [
+                        {
+                            path: entry.fullPath.replace(/^\/+/, ""),
+                            file,
+                        },
+                    ];
+                }
+                if (entry.isDirectory) {
+                    const reader = entry.createReader();
+                    const all = [];
+                    let batch;
+                    do {
+                        batch = await new Promise((res, rej) =>
+                            reader.readEntries(res, rej),
+                        );
+                        all.push(...batch);
+                    } while (batch.length);
+                    const out = [];
+                    for (const child of all) {
+                        out.push(...(await traverseEntry(child)));
+                    }
+                    return out;
+                }
+                return [];
+            }
+
+            function handleFiles(files) {
+                const books = [];
+                let zipFile = null;
+                for (const f of files) {
+                    if (f.name.toLowerCase().endsWith(".zip")) {
+                        if (!zipFile) zipFile = f;
+                    } else books.push({ path: f.name, file: f });
+                }
+                if (zipFile) {
+                    zipToBooks(zipFile);
+                } else if (books.length) {
+                    processBooks(books, "books");
+                } else {
+                    showError("Нет .fb2/.xml файлов или zip-архивов.");
+                }
+            }
+
+            async function zipToBooks(zipFile) {
+                hideError();
+                showProgress(0, "Читаю архив…");
+                try {
+                    const stem = zipFile.name.replace(/\.zip$/i, "");
+                    const buf = await zipFile.arrayBuffer();
+                    const zip = await JSZip.loadAsync(buf);
+                    const entries = [];
+                    zip.forEach((relPath, f) => {
+                        if (!f.dir) entries.push({ relPath, f });
+                    });
+                    if (!entries.length) {
+                        showError("Архив пуст.");
+                        hideProgress();
+                        return;
+                    }
+                    // Drop a single common root folder if present
+                    const roots = new Set(
+                        entries.map((e) => e.relPath.split("/")[0]),
+                    );
+                    const rootFiles = entries.filter(
+                        (e) => !e.relPath.includes("/"),
+                    );
+                    let prefix = "";
+                    if (roots.size === 1 && rootFiles.length === 0) {
+                        prefix = [...roots][0] + "/";
+                    }
+                    const books = [];
+                    for (const e of entries) {
+                        const f = await e.f.async("uint8array");
+                        const name =
+                            e.relPath.slice(prefix.length).split("/").pop();
+                        books.push({
+                            path: e.relPath.slice(prefix.length),
+                            file: new File([f], name),
+                        });
+                    }
+                    await processBooks(books, stem + "_epub");
+                } catch (err) {
+                    showError("Не удалось прочитать zip: " + (err.message || err));
+                    hideProgress();
+                }
+            }
+
+            // ===== FB2 → EPUB (порт convertToEpub из converter.html) =====
+
+            async function readFB2WithDeclaredEncoding(file) {
+                const buf = await file.arrayBuffer();
+                const bytes = new Uint8Array(buf);
+                const headAscii = Array.from(bytes.slice(0, 1024))
+                    .map((b) => String.fromCharCode(b))
+                    .join("");
+                const m = headAscii.match(
+                    /encoding\s*=\s*["']([\w\-]+)["']/i,
+                );
+                const enc = (m ? m[1] : "utf-8").toLowerCase();
+                const decoder = new TextDecoder(enc);
+                return decoder.decode(bytes);
+            }
+
+            function extractMetadata(xmlDoc) {
+                const titleInfo =
+                    xmlDoc.querySelector("description > title-info") ||
+                    xmlDoc.querySelector("title-info");
+                let title = "Untitled";
+                let author = "Unknown Author";
+                let language = "en";
+                let date = "";
+                if (titleInfo) {
+                    const titleElem = titleInfo.querySelector("book-title");
+                    if (titleElem && titleElem.textContent.trim())
+                        title = titleElem.textContent.trim();
+                    const authorElem = titleInfo.querySelector("author");
+                    if (authorElem) {
+                        const parts = [];
+                        const fn = authorElem.querySelector("first-name");
+                        const mn = authorElem.querySelector("middle-name");
+                        const lnEl = authorElem.querySelector("last-name");
+                        if (fn) parts.push(fn.textContent);
+                        if (mn) parts.push(mn.textContent);
+                        if (lnEl) parts.push(lnEl.textContent);
+                        const joined = parts.join(" ").trim();
+                        if (joined) author = joined;
+                    }
+                    const langElem =
+                        titleInfo.querySelector("lang") ||
+                        titleInfo.querySelector("src-lang");
+                    if (langElem && langElem.textContent.trim())
+                        language = langElem.textContent.trim();
+                    const dateElem = titleInfo.querySelector("date");
+                    if (dateElem)
+                        date =
+                            dateElem.getAttribute("value") ||
+                            dateElem.textContent.trim();
+                }
+                return { title, author, language, date };
+            }
+
+            function extractChapters(xmlDoc, binaries) {
+                const chapters = [];
+                let chapterIndex = 1;
+                const pushed = new Set();
+                function pushSectionAsChapter(section) {
+                    pushed.add(section);
+                    const titleNode =
+                        section.querySelector(":scope > title");
+                    const chapTitle = titleNode
+                        ? textContentDeep(titleNode).trim()
+                        : "";
+                    chapters.push({
+                        id: `ch${chapterIndex}`,
+                        title: chapTitle || `Chapter ${chapterIndex}`,
+                        content: serializeSectionToXHTML(section, binaries),
+                    });
+                    chapterIndex++;
+                }
+                const bodies = xmlDoc.querySelectorAll("body");
+                if (bodies.length) {
+                    bodies.forEach((body) => {
+                        const sections = body.querySelectorAll(":scope > section");
+                        if (sections.length) {
+                            sections.forEach((sec) => {
+                                if (!pushed.has(sec))
+                                    pushSectionAsChapter(sec);
+                            });
+                        } else if (!pushed.has(body)) {
+                            pushSectionAsChapter(body);
+                        }
+                    });
+                } else {
+                    xmlDoc.querySelectorAll("section").forEach((sec) => {
+                        if (pushed.has(sec)) return;
+                        let nested = false;
+                        pushed.forEach((p) => {
+                            if (p.contains(sec)) nested = true;
+                        });
+                        if (!nested) pushSectionAsChapter(sec);
+                    });
+                }
+                return chapters;
+            }
+
+            async function convertBookToEpub(file) {
+                const text = await readFB2WithDeclaredEncoding(file);
+                const parser = new DOMParser();
+                const xmlDoc = parser.parseFromString(text, "text/xml");
+                if (xmlDoc.querySelector("parsererror"))
+                    throw new Error("Invalid FB2/XML");
+                const meta = extractMetadata(xmlDoc);
+                // binaries
+                const binaries = {};
+                xmlDoc.querySelectorAll("binary[id]").forEach((b) => {
+                    const id = b.getAttribute("id");
+                    const mime = (
+                        b.getAttribute("content-type") || "image/jpeg"
+                    ).toLowerCase();
+                    const base64 = (b.textContent || "").replace(/\s+/g, "");
+                    binaries[id] = {
+                        mime,
+                        base64,
+                        ext: mimeToExt(mime),
+                    };
+                });
+                const chapters = extractChapters(xmlDoc, binaries);
+                if (!chapters.length)
+                    throw new Error("No content sections found");
+
+                const lang = (meta.language || "en").toLowerCase();
+                const zip = new JSZip();
+                zip.file("mimetype", "application/epub+zip", {
+                    compression: "STORE",
+                });
+                zip
+                    .folder("META-INF")
+                    .file(
+                        "container.xml",
+                        `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0"
+  xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf"
+              media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`,
+                    );
+                const oebps = zip.folder("OEBPS");
+                oebps.file("styles.css", STYLES_CSS);
+
+                const manifestItems = [
+                    {
+                        id: "css",
+                        href: "styles.css",
+                        mediaType: "text/css",
+                    },
+                ];
+                const spineItemrefs = [];
+                chapters.forEach((ch, idx) => {
+                    const filename = `chapter-${idx + 1}.xhtml`;
+                    oebps.file(
+                        filename,
+                        wrapAsXHTML(ch.title, ch.content, lang),
+                    );
+                    manifestItems.push({
+                        id: ch.id,
+                        href: filename,
+                        mediaType: "application/xhtml+xml",
+                    });
+                    spineItemrefs.push({ idref: ch.id });
+                });
+
+                const usedImageHrefs = new Set();
+                chapters.forEach((ch) => {
+                    const regex = /src="images\/([^"]+)"/g;
+                    let m;
+                    while ((m = regex.exec(ch.content)) !== null)
+                        usedImageHrefs.add(m[1]);
+                });
+                const imageKeys = usedImageHrefs.size
+                    ? [...usedImageHrefs]
+                    : Object.keys(binaries).map(
+                          (id) => `${id}.${binaries[id].ext}`,
+                      );
+                const imagesFolder = oebps.folder("images");
+                for (const name of imageKeys) {
+                    let id, ext;
+                    if (name.includes(".")) {
+                        id = name.substring(0, name.lastIndexOf("."));
+                        ext = name.substring(name.lastIndexOf(".") + 1);
+                    } else {
+                        id = name;
+                        ext = (binaries[id] && binaries[id].ext) || "jpg";
+                    }
+                    const bin = binaries[id];
+                    if (!bin) continue;
+                    imagesFolder.file(
+                        `${id}.${ext}`,
+                        base64ToUint8Array(bin.base64),
+                    );
+                    manifestItems.push({
+                        id: `img_${id}`,
+                        href: `images/${id}.${ext}`,
+                        mediaType: bin.mime,
+                    });
+                }
+
+                oebps.file(
+                    "nav.xhtml",
+                    buildNavXHTML(meta.title || "Untitled", chapters, lang),
+                );
+                manifestItems.push({
+                    id: "nav",
+                    href: "nav.xhtml",
+                    mediaType: "application/xhtml+xml",
+                    properties: "nav",
+                });
+                oebps.file(
+                    "content.opf",
+                    buildContentOpf({
+                        id: "urn:uuid:" + generateUUIDv4(),
+                        title: meta.title || "Untitled",
+                        author: meta.author || "Unknown Author",
+                        lang,
+                        date:
+                            meta.date ||
+                            new Date().toISOString().slice(0, 10),
+                        manifestItems,
+                        spineItemrefs,
+                    }),
+                );
+
+                const bytes = await zip.generateAsync({
+                    type: "uint8array",
+                    compression: "DEFLATE",
+                    compressionOptions: { level: 9 },
+                });
+                return {
+                    bytes,
+                    epubName: `${slugify(meta.title || "book")}.epub`,
+                };
+            }
+
+            // ===== Batch driver =====
+            async function processBooks(books, outZipStem) {
+                hideError();
+                resultsDiv.classList.add("hidden");
+                okList.innerHTML = "";
+                failList.innerHTML = "";
+
+                const fb2books = books.filter((b) =>
+                    /\.(fb2|xml)$/i.test(b.path),
+                );
+                if (!fb2books.length) {
+                    showError(
+                        "В входе нет ни одного .fb2 или .xml файла " +
+                            `(всего entrей: ${books.length}).`,
+                    );
+                    return;
+                }
+
+                showProgress(2, `Найдено книг: ${fb2books.length}`);
+                const outZip = new JSZip();
+                const seen = new Set();
+                const ok = [];
+                const fail = [];
+
+                for (let i = 0; i < fb2books.length; i++) {
+                    const b = fb2books[i];
+                    const parts = b.path.split("/");
+                    const dir = parts.slice(0, -1).join("/");
+                    let epubName;
+                    let res = null;
+                    try {
+                        res = await convertBookToEpub(b.file);
+                        epubName = res.epubName;
+                    } catch (err) {
+                        fail.push({ path: b.path, err: err.message || String(err) });
+                        updateProgress(
+                            2 + Math.round(((i + 1) / fb2books.length) * 96),
+                            `${i + 1}/${fb2books.length}`,
+                        );
+                        continue;
+                    }
+                    // dedupe names inside one folder
+                    let key = dir + "/" + epubName;
+                    let n = 2;
+                    const stem = epubName.replace(/\.epub$/i, "");
+                    while (seen.has(key)) {
+                        epubName = `${stem}_${n}.epub`;
+                        key = dir + "/" + epubName;
+                        n++;
+                    }
+                    seen.add(key);
+                    const arc = dir ? `${dir}/${epubName}` : epubName;
+                    outZip.file(arc, res.bytes);
+                    ok.push({ from: b.path, to: arc });
+                    updateProgress(
+                        2 + Math.round(((i + 1) / fb2books.length) * 96),
+                        `${i + 1}/${fb2books.length}: ${b.path}`,
+                    );
+                }
+
+                showProgress(99, "Упаковываю…");
+                outBlob = await outZip.generateAsync({
+                    type: "blob",
+                    compression: "DEFLATE",
+                    compressionOptions: { level: 9 },
+                });
+                const zipName = `${
+                    (outZipStem || "books").replace(/[^\w\s.-]+/g, "") || "books"
+                }.zip`;
+                downloadBtn.href = URL.createObjectURL(outBlob);
+                downloadBtn.download = zipName;
+                downloadBtn.textContent = `Скачать ${zipName} (${formatFileSize(outBlob.size)})`;
+
+                summaryDiv.className =
+                    ok.length && !fail.length
+                        ? "p-4 rounded-lg border text-sm font-medium bg-green-50 border-green-300 text-green-800"
+                        : ok.length
+                          ? "p-4 rounded-lg border text-sm font-medium bg-yellow-50 border-yellow-300 text-yellow-800"
+                          : "p-4 rounded-lg border text-sm font-medium bg-red-50 border-red-300 text-red-800";
+                summaryDiv.textContent = `Готово: ${ok.length} сконвертировано, ${fail.length} с ошибками. Структура папок сохранена.`;
+                ok.forEach((o) => {
+                    const li = document.createElement("li");
+                    li.textContent = `✓ ${o.from} → ${o.to}`;
+                    okList.appendChild(li);
+                });
+                fail.forEach((f) => {
+                    const li = document.createElement("li");
+                    li.textContent = `✗ ${f.path}: ${f.err}`;
+                    failList.appendChild(li);
+                });
+                if (!ok.length) okList.classList.add("hidden");
+                else okList.classList.remove("hidden");
+                failList.classList.toggle("hidden", !fail.length);
+                resultsDiv.classList.remove("hidden");
+                updateProgress(100, "100%");
+                setTimeout(hideProgress, 600);
+            }
+
+            // ===== Helpers (порт из converter.html) =====
+            const STYLES_CSS = `@charset "UTF-8";
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", "Liberation Sans", Arial, "Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji"; line-height: 1.6; padding: 1rem; }
+h1,h2,h3 { line-height: 1.25; }
+h1 { font-size: 1.6rem; margin: 1rem 0 .5rem; }
+h2 { font-size: 1.4rem; margin: 1rem 0 .5rem; }
+h3 { font-size: 1.2rem; margin: .8rem 0 .4rem; }
+p { margin: .6rem 0; }
+blockquote { margin: .8rem 1rem; padding-left: .8rem; border-left: 3px solid #ccc; }
+.poem { margin: .8rem 0; }
+.stanza { margin: .6rem 0; }
+img { max-width: 100%; height: auto; }
+hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
+
+            function updateProgress(val, text) {
+                progressBar.style.width = val + "%";
+                progressText.textContent = text || val + "%";
+            }
+            function showProgress(val, text) {
+                progressContainer.classList.remove("hidden");
+                updateProgress(val, text);
+            }
+            function hideProgress() {
+                progressContainer.classList.add("hidden");
+            }
+            function formatFileSize(bytes) {
+                if (bytes < 1024) return bytes + " B";
+                const units = ["KB", "MB", "GB"];
+                let i = 0;
+                do {
+                    bytes = bytes / 1024;
+                    i++;
+                } while (bytes >= 1024 && i < units.length - 1);
+                return bytes.toFixed(2) + " " + units[i];
+            }
+            function showError(msg) {
+                errorText.textContent = msg;
+                errorMessage.classList.remove("hidden");
+            }
+            function hideError() {
+                errorText.textContent = "";
+                errorMessage.classList.add("hidden");
+            }
+            function textContentDeep(node) {
+                if (node.nodeType === 3) return node.nodeValue || "";
+                let s = "";
+                node.childNodes.forEach((n) => (s += textContentDeep(n)));
+                return s;
+            }
+            function escapeXML(s) {
+                return (s || "")
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;")
+                    .replace(/'/g, "&#39;");
+            }
+            function serializeInline(node, binaries) {
+                if (node.nodeType === 3) return escapeXML(node.nodeValue || "");
+                if (node.nodeType !== 1) return "";
+                const tag = node.tagName.toLowerCase();
+                const children = [...node.childNodes]
+                    .map((n) => serializeInline(n, binaries))
+                    .join("");
+                switch (tag) {
+                    case "emphasis":
+                        return `<em>${children}</em>`;
+                    case "strong":
+                        return `<strong>${children}</strong>`;
+                    case "code":
+                        return `<code>${children}</code>`;
+                    case "sub":
+                        return `<sub>${children}</sub>`;
+                    case "sup":
+                        return `<sup>${children}</sup>`;
+                    case "strikethrough":
+                        return `<s>${children}</s>`;
+                    case "a": {
+                        const href =
+                            node.getAttribute("xlink:href") ||
+                            node.getAttribute("href") ||
+                            "";
+                        const safeHref = href.startsWith("#")
+                            ? href
+                            : escapeXML(href);
+                        return `<a href="${escapeXML(safeHref)}">${children || escapeXML(node.textContent)}</a>`;
+                    }
+                    case "image": {
+                        const href = (
+                            node.getAttribute("xlink:href") || ""
+                        ).replace(/^#/, "");
+                        if (href && binaries[href]) {
+                            const ext = binaries[href].ext || "jpg";
+                            return `<img alt="" src="images/${href}.${ext}" />`;
+                        }
+                        return "";
+                    }
+                    default:
+                        return children;
+                }
+            }
+            function serializeSectionToXHTML(section, binaries) {
+                let html = "";
+                const nodes = [...section.childNodes];
+                const titleNode = section.querySelector(":scope > title");
+                if (titleNode) {
+                    const t = titleNode.querySelector("p")
+                        ? [...titleNode.querySelectorAll("p")]
+                              .map((p) => serializeInline(p, binaries))
+                              .join(" ")
+                        : escapeXML(textContentDeep(titleNode).trim());
+                    html += `<h2>${t}</h2>`;
+                }
+                for (const node of nodes) {
+                    if (node.nodeType !== 1) continue;
+                    const tag = node.tagName.toLowerCase();
+                    if (tag === "title") continue;
+                    if (tag === "p") {
+                        html += `<p>${serializeInline(node, binaries)}</p>`;
+                    } else if (tag === "subtitle") {
+                        html += `<h3>${serializeInline(node, binaries)}</h3>`;
+                    } else if (tag === "epigraph") {
+                        const inner = [...node.querySelectorAll("p")]
+                            .map((p) => serializeInline(p, binaries))
+                            .join("");
+                        html += `<blockquote>${inner}</blockquote>`;
+                    } else if (tag === "cite") {
+                        const inner = [...node.childNodes]
+                            .map((n) => serializeInline(n, binaries))
+                            .join("");
+                        html += `<blockquote>${inner}</blockquote>`;
+                    } else if (tag === "poem") {
+                        html += `<div class="poem">`;
+                        const title = node.querySelector(":scope > title");
+                        if (title)
+                            html += `<h3>${serializeInline(title, binaries)}</h3>`;
+                        node.querySelectorAll(":scope > stanza").forEach(
+                            (st) => {
+                                html += `<div class="stanza">`;
+                                st.querySelectorAll(":scope > v").forEach(
+                                    (v) => {
+                                        html += `<div>${serializeInline(v, binaries)}</div>`;
+                                    },
+                                );
+                                html += `</div>`;
+                            },
+                        );
+                        const author = node.querySelector(
+                            ":scope > text-author",
+                        );
+                        if (author)
+                            html += `<div class="text-right italic">${serializeInline(author, binaries)}</div>`;
+                        html += `</div>`;
+                    } else if (tag === "empty-line") {
+                        html += `<hr />`;
+                    } else if (tag === "image") {
+                        const href = (
+                            node.getAttribute("xlink:href") || ""
+                        ).replace(/^#/, "");
+                        if (href && binaries[href]) {
+                            const ext = binaries[href].ext || "jpg";
+                            html += `<p><img alt="" src="images/${href}.${ext}" /></p>`;
+                        }
+                    } else if (tag === "section") {
+                        html += serializeSectionToXHTML(node, binaries);
+                    } else {
+                        html += `<p>${serializeInline(node, binaries)}</p>`;
+                    }
+                }
+                return html || "<p></p>";
+            }
+            function wrapAsXHTML(title, bodyContent, lang) {
+                return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${escapeXML(lang)}" lang="${escapeXML(lang)}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeXML(title)}</title>
+  <link rel="stylesheet" type="text/css" href="styles.css" />
+</head>
+<body>
+  <h1>${escapeXML(title)}</h1>
+  ${bodyContent}
+</body>
+</html>`;
+            }
+            function buildNavXHTML(bookTitle, chapters, lang) {
+                const lis = chapters
+                    .map(
+                        (ch, i) =>
+                            `<li><a href="chapter-${i + 1}.xhtml">${escapeXML(ch.title)}</a></li>`,
+                    )
+                    .join("\n");
+                return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${escapeXML(lang)}" lang="${escapeXML(lang)}">
+<head>
+  <meta charset="UTF-8" />
+  <title>Table of Contents</title>
+  <link rel="stylesheet" type="text/css" href="styles.css" />
+</head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h2>${escapeXML(bookTitle)}</h2>
+    <ol>
+      ${lis}
+    </ol>
+  </nav>
+</body>
+</html>`;
+            }
+            function buildContentOpf({
+                id,
+                title,
+                author,
+                lang,
+                date,
+                manifestItems,
+                spineItemrefs,
+            }) {
+                const manifestXml = manifestItems
+                    .map((it) => {
+                        const props = it.properties
+                            ? ` properties="${it.properties}"`
+                            : "";
+                        return `<item id="${escapeXML(it.id)}" href="${escapeXML(it.href)}" media-type="${escapeXML(it.mediaType)}"${props} />`;
+                    })
+                    .join("\n      ");
+                const spineXml = spineItemrefs
+                    .map((sr) => `<itemref idref="${escapeXML(sr.idref)}" />`)
+                    .join("\n      ");
+                return `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="pub-id" version="3.0" xml:lang="${escapeXML(lang)}">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="pub-id">${escapeXML(id)}</dc:identifier>
+    <dc:title>${escapeXML(title)}</dc:title>
+    <dc:language>${escapeXML(lang)}</dc:language>
+    <dc:creator>${escapeXML(author)}</dc:creator>
+    <dc:date>${escapeXML(date)}</dc:date>
+    <meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d+Z$/, "Z")}</meta>
+  </metadata>
+  <manifest>
+      ${manifestXml}
+  </manifest>
+  <spine>
+      ${spineXml}
+  </spine>
+</package>`;
+            }
+            function mimeToExt(mime) {
+                if (!mime) return "jpg";
+                if (mime.includes("jpeg") || mime.includes("jpg")) return "jpg";
+                if (mime.includes("png")) return "png";
+                if (mime.includes("gif")) return "gif";
+                if (mime.includes("svg")) return "svg";
+                if (mime.includes("webp")) return "webp";
+                return "bin";
+            }
+            function base64ToUint8Array(base64) {
+                const binaryString = atob(base64);
+                const len = binaryString.length;
+                const bytes = new Uint8Array(len);
+                for (let i = 0; i < len; i++)
+                    bytes[i] = binaryString.charCodeAt(i);
+                return bytes;
+            }
+            // Отличие от converter.html: здесь \w заменён на Unicode-классы,
+            // чтобы кириллические названия не схлопывались в "book".
+            function slugify(s) {
+                return (
+                    (s || "book")
+                        .normalize("NFKD")
+                        .replace(/[\u0300-\u036f]/g, "")
+                        .replace(/[^\p{L}\p{N}\s.-]+/gu, "")
+                        .trim()
+                        .replace(/\s+/g, "_")
+                        .substring(0, 80) || "book"
+                );
+            }
+            function generateUUIDv4() {
+                const rnd = crypto.getRandomValues(new Uint8Array(16));
+                rnd[6] = (rnd[6] & 0x0f) | 0x40;
+                rnd[8] = (rnd[8] & 0x3f) | 0x80;
+                const hex = [...rnd]
+                    .map((b) => b.toString(16).padStart(2, "0"))
+                    .join("");
+                return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+            }
+        </script>
+    </body>
+</html>
