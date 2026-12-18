@@ -565,6 +565,12 @@ def fb2_to_epub(fb2_path: Path, no_images=False):
     chapters = extract_chapters(root, binaries)
     if not chapters:
         raise ValueError("в FB2 не найдено ни одной контент-секции")
+    # Статистика отчёта: сколько картинок убрал режим --no-images
+    removed_images = 0
+    if no_images:
+        for b in root.iter():
+            if ln(b.tag) == "binary" and b.get("id"):
+                removed_images += 1
 
     lang = (meta["lang"] or "en").lower()
     buf = io.BytesIO()
@@ -621,7 +627,7 @@ def fb2_to_epub(fb2_path: Path, no_images=False):
                          "mediaType": "application/xhtml+xml",
                          "properties": "nav"})
         epub.writestr("OEBPS/content.opf", build_content_opf(meta, manifest, spine))
-    return buf.getvalue(), repaired
+    return buf.getvalue(), repaired, removed_images
 
 # ---------------------------------------------------------------- batch driver
 
@@ -634,12 +640,12 @@ def find_books(base: Path):
 
 
 def _convert_one(book: Path, no_images=False):
-    """Воркер: одна книга → (book, data|None, repaired, err)."""
+    """Воркер: одна книга → (book, data|None, repaired, removed, err)."""
     try:
-        data, repaired = fb2_to_epub(book, no_images)
-        return (book, data, repaired, None)
+        data, repaired, removed = fb2_to_epub(book, no_images)
+        return (book, data, repaired, removed, None)
     except Exception as e:  # noqa: BLE001
-        return (book, None, False, str(e))
+        return (book, None, False, 0, str(e))
 
 
 def convert_batch(input_path: Path, output: Path, keep_structure=False,
@@ -676,11 +682,11 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
     else:
         converted = [_convert_one(b, no_images) for b in books]
 
-    results = {"ok": [], "fail": []}
+    results = {"ok": [], "fail": [], "removed_images": 0}
     seen_names = set()
     # EPUB уже deflate-нут — во внешнем zip храним без пережатия
     with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as out:
-        for book, data, repaired, err in converted:
+        for book, data, repaired, removed, err in converted:
             rel_dir = book.parent.relative_to(base)
             arc_dir = rel_dir  # samaya structura papok
             epub_name = slugify(_title_of(book) or book.stem) + ".epub"
@@ -697,6 +703,7 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
                 results["fail"].append((str(book.relative_to(base)), err))
                 print(f"  [!] {book.relative_to(base)}: {err}", file=sys.stderr)
             else:
+                results["removed_images"] += removed
                 out.writestr(arcname, data)
                 if include_fb2:
                     fb2_rel = str(arc_dir / book.name) if str(arc_dir) != "." else book.name
@@ -781,6 +788,8 @@ def main():
         print(f"\n✗ С ошибкой ({len(fail)}):")
         for src, err in fail:
             print(f"  {src}: {err}")
+    if args.no_images:
+        print(f"\n🖼 Картинки убраны из книг: {results['removed_images']}")
     return 0 if not fail else 1
 
 

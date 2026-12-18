@@ -28,7 +28,8 @@ no servers. 🚀
   Pro/X4 Classic, Seeed Studio Sticky, EEGO Reader A4, BOOX Picco and
   others on ESP32)
 - **Text-only EPUB** (the "Text only" checkbox): conversion without any
-  images — text only; in the CLI — the `--no-images` flag
+  images — text only; in the CLI — the `--no-images` flag. When a mode
+  is active, the report shows an "images removed/recompressed: N" line
 - 100% local — your books never leave your computer
 - No installs, no dependencies, no backend; works offline — just open the
   HTML file

@@ -168,6 +168,10 @@
                         id="summary"
                         class="p-4 rounded-lg border text-sm font-medium"
                     ></div>
+                    <div
+                        id="imgReport"
+                        class="hidden mt-3 p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-sm font-medium text-indigo-800"
+                    ></div>
                     <div id="okGroup" class="mt-3 hidden">
                         <p
                             class="text-xs font-semibold text-green-700 mb-1"
@@ -247,6 +251,7 @@
             const errorText = document.getElementById("errorText");
             const resultsDiv = document.getElementById("results");
             const summaryDiv = document.getElementById("summary");
+            const imgReport = document.getElementById("imgReport");
             const okGroup = document.getElementById("okGroup");
             const okList = document.getElementById("okList");
             const okCount = document.getElementById("okCount");
@@ -746,9 +751,15 @@
                         .replace(/_+/g, " ")
                         .trim() || "Untitled";
                 const meta = extractMetadata(xmlDoc, fallbackTitle);
-                // binaries (режим «только текст» — не собираем вовсе)
+                // binaries (режим «только текст» — не собираем вовсе;
+                // imagesRemoved/imagesRecompressed — статистика отчёта)
                 const binaries = {};
-                if (!(imgOpts && imgOpts.noImages)) {
+                let imagesRemoved = 0;
+                let imagesRecompressed = 0;
+                if (imgOpts && imgOpts.noImages) {
+                    imagesRemoved =
+                        xmlDoc.querySelectorAll("binary[id]").length;
+                } else {
                     xmlDoc.querySelectorAll("binary[id]").forEach((b) => {
                         const id = b.getAttribute("id");
                         const mime = (
@@ -760,16 +771,29 @@
                         );
                         binaries[id] = { mime, base64, ext: mimeToExt(mime) };
                     });
-                    // Режим «слабые устройства»: пережать и уменьшить
+                    // Режим «слабые устройства»: пережать и уменьшить.
+                    // Пережатыми считаем только реально изменившиеся —
+                    // svg, мелковатые и альфа-PNG по don't-bloat
+                    // остаются originals (recompressImage вернул bin).
                     if (imgOpts && imgOpts.lite) {
-                        for (const id of Object.keys(binaries))
-                            binaries[id] = await recompressImage(binaries[id]);
+                        for (const id of Object.keys(binaries)) {
+                            const out = await recompressImage(binaries[id]);
+                            if (out !== binaries[id]) imagesRecompressed++;
+                            binaries[id] = out;
+                        }
                     }
                 }
                 const chapters = extractChapters(xmlDoc, binaries);
                 if (!chapters.length)
                     throw new Error("в FB2 не найдено ни одной контент-секции");
-                return { meta, chapters, binaries, repaired };
+                return {
+                    meta,
+                    chapters,
+                    binaries,
+                    repaired,
+                    imagesRemoved,
+                    imagesRecompressed,
+                };
             }
 
             // ===== Фаза 2: сборка EPUB (Web Workers, параллельно) =====
@@ -1070,6 +1094,7 @@
                 okList.innerHTML = "";
                 repList.innerHTML = "";
                 failList.innerHTML = "";
+                imgReport.classList.add("hidden");
 
                 const fb2books = books.filter((b) =>
                     /\.(fb2|xml)$/i.test(b.path),
@@ -1137,6 +1162,8 @@
                 const ok = [];
                 const fail = [];
                 let repairedCount = 0;
+                let imagesRemovedCount = 0;
+                let imagesRecompressedCount = 0;
                 for (let i = 0; i < n; i++) {
                     const b = fb2books[i];
                     const p = partsList[i] || {};
@@ -1169,6 +1196,9 @@
                     // EPUB уже deflate-нут — храним без пережатия
                     outZip.file(arc, r.bytes, { compression: "STORE" });
                     if (r.repaired) repairedCount++;
+                    const pp = p.parts || {};
+                    imagesRemovedCount += pp.imagesRemoved || 0;
+                    imagesRecompressedCount += pp.imagesRecompressed || 0;
                     ok.push({ from: b.path, to: arc, repaired: r.repaired });
                 }
 
@@ -1226,6 +1256,19 @@
                     failList.appendChild(li);
                 });
                 failGroup.classList.toggle("hidden", !fail.length);
+
+                // Отчёт по картинкам: поле появляется, когда режим
+                // включён (даже если картинок не было — покажем N=0)
+                let imgLine = "";
+                if (imgOpts.noImages)
+                    imgLine =
+                        "🖼 Картинки убраны из книг: " + imagesRemovedCount;
+                else if (imgOpts.lite)
+                    imgLine =
+                        "🖼 Картинки пережаты в книгах: " +
+                        imagesRecompressedCount;
+                imgReport.textContent = imgLine;
+                imgReport.classList.toggle("hidden", !imgLine);
 
                 resultsDiv.classList.remove("hidden");
                 updateProgress(100, "100%");
