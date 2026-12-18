@@ -683,22 +683,27 @@ def main():
                             include_fb2=args.include_fb2)
 
     ok = results["ok"]
-    repaired_n = sum(1 for _, _, r in ok if r)
-    repaired_note = (
-        f" (из них {repaired_n} восстановлено из повреждённого FB2)"
-        if repaired_n
-        else ""
-    )
+    clean = [(s, a) for s, a, r in ok if not r]
+    repaired = [(s, a) for s, a, r in ok if r]
+    fail = results["fail"]
     print(
-        f"\nГотово: {len(ok)} сконвертировано{repaired_note}, "
-        f"{len(results['fail'])} с ошибками"
+        f"\nГотово: {len(ok)} сконвертировано "
+        f"({len(repaired)} восстановлено), {len(fail)} с ошибками"
     )
     print(f"Архив: {output} ({output.stat().st_size / 1024:.0f} КБ)")
-    for src, arc, repaired in ok:
-        print(f"  [ok] {src} -> {arc}" + (" (восстановлено)" if repaired else ""))
-    for src, err in results["fail"]:
-        print(f"  [!!] {src}: {err}")
-    return 0 if not results["fail"] else 1
+    if clean:
+        print(f"\n✓ Успешно ({len(clean)}):")
+        for src, arc in clean:
+            print(f"  {src} -> {arc}")
+    if repaired:
+        print(f"\n↻ Восстановлено из повреждённого FB2 ({len(repaired)}):")
+        for src, arc in repaired:
+            print(f"  {src} -> {arc}")
+    if fail:
+        print(f"\n✗ С ошибкой ({len(fail)}):")
+        for src, err in fail:
+            print(f"  {src}: {err}")
+    return 0 if not fail else 1
 
 
 if __name__ == "__main__":
