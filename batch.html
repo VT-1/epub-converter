@@ -39,7 +39,8 @@
                 </h1>
                 <p class="text-purple-100">
                     Целые папки (с подпапками) или zip-архив → один zip с
-                    EPUB, разложенными по той же структуре
+                    EPUB, разложенными по той же структуре — параллельно, на
+                    всех ядрах
                 </p>
             </div>
 
@@ -1127,33 +1128,36 @@
                 };
                 downloadBtn.classList.remove("hidden");
 
-                // Три группы: чисто / восстановлено / ошибки
+                // Три группы: чисто / восстановлено / ошибки.
+                // Группы непересекающиеся (parity с CLI): «✓ Успешно» —
+                // конвертации без восстановления; восстановленные живут
+                // только в «↻». В summary «из них N восстановлено» —
+                // восстановленные входят в общее число сконвертированных.
+                const clean = ok.filter((o) => !o.repaired);
+                const repairedBooks = ok.filter((o) => o.repaired);
                 summaryDiv.textContent =
                     `Готово: ${ok.length} сконвертировано` +
                     (repairedCount
                         ? `, из них ${repairedCount} восстановлено из повреждённого FB2`
                         : "") +
                     (fail.length ? `, ${fail.length} с ошибками` : "");
-                okCount.textContent = `✓ Успешно (${ok.length})`;
-                ok.forEach((o) => {
+                okCount.textContent = clean.length;
+                clean.forEach((o) => {
                     const li = document.createElement("li");
-                    if (o.repaired) li.classList.add("rep");
                     li.textContent = `${o.from} → ${o.to}`;
                     okList.appendChild(li);
                 });
-                okGroup.classList.toggle("hidden", !ok.length);
+                okGroup.classList.toggle("hidden", !clean.length);
 
-                repCount.textContent = `↻ Восстановлено из повреждённого FB2 (${repairedCount})`;
-                ok
-                    .filter((o) => o.repaired)
-                    .forEach((o) => {
-                        const li = document.createElement("li");
-                        li.textContent = `${o.from} → ${o.to}`;
-                        repList.appendChild(li);
-                    });
+                repCount.textContent = repairedCount;
+                repairedBooks.forEach((o) => {
+                    const li = document.createElement("li");
+                    li.textContent = `${o.from} → ${o.to}`;
+                    repList.appendChild(li);
+                });
                 repGroup.classList.toggle("hidden", !repairedCount);
 
-                failCount.textContent = `✗ С ошибкой (${fail.length})`;
+                failCount.textContent = fail.length;
                 fail.forEach((f) => {
                     const li = document.createElement("li");
                     li.textContent = `${f.path}: ${f.err}`;
