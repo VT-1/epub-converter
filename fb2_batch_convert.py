@@ -11,6 +11,7 @@ FB2 → EPUB batch converter.
 
 Использование:
   fb2_batch_convert.py INPUT [-o OUTPUT.zip] [--keep-structure]
+                        [--include-fb2] [-j N]
 
   INPUT            папка или zip с fb2/xml-книгами
   -o, --output     путь итогового архива (по умолчанию <вход>_epub.zip)
@@ -18,16 +19,19 @@ FB2 → EPUB batch converter.
                    отбрасывается (её содержимое становится корнем);
                    с флагом структура сохраняется вместе с корневой папкой
   --include-fb2    класть в выходной zip и исходные .fb2 рядом с .epub
+  -j, --jobs       число процессов конвертации (по умолчанию — все ядра)
 """
 
 import argparse
 import base64
 import io
+import os
 import re
 import sys
 import tempfile
 import uuid
 import zipfile
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -170,6 +174,40 @@ def balance_repair(t: str) -> str:
     return res
 
 
+BARE_LT_TAG_RE = re.compile(
+    r"<(?:!--.*?-->|![A-Za-z][^>]*|\?[\s\S]*?\?|"
+    r"/?(?:[A-Za-z_:][\w:.-]*(?:\s+[A-Za-z_:][\w:.-]*\s*=\s*"
+    r"(?:\"[^\"]*\"|'[^']*'))*\s*\/?)>)",
+    re.S,
+)
+
+
+def escape_bare_lt(t: str):
+    """«Голые» < в тексте → &lt;: тег может начинаться только с ASCII-буквы,
+    /, ! или ?; всё остальное после < — текст (ASCII-арт, кавычки)."""
+    if "<" not in t:
+        return t
+    out = []
+    i = 0
+    n = len(t)
+    changed = False
+    while i < n:
+        j = t.find("<", i)
+        if j < 0:
+            out.append(t[i:])
+            break
+        out.append(t[i:j])
+        m = BARE_LT_TAG_RE.match(t, j)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+        else:
+            out.append("&lt;")
+            changed = True
+            i = j + 1
+    return "".join(out) if changed else t
+
+
 def repair_fb2(text: str):
     """Восстановление повреждённого FB2 → (исправленный_текст, восстановлено).
 
@@ -181,6 +219,11 @@ def repair_fb2(text: str):
     t2 = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", t)
     if t2 != t:
         t = t2
+        repaired = True
+    # «голые» < в тексте → &lt;
+    t3 = escape_bare_lt(t)
+    if t3 != t:
+        t = t3
         repaired = True
     if not re.match(r"\s*<\?xml", t):
         t = '<?xml version="1.0" encoding="UTF-8"?>\n' + t
@@ -522,7 +565,7 @@ def fb2_to_epub(fb2_path: Path):
 
     lang = (meta["lang"] or "en").lower()
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as epub:
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as epub:
         epub.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip",
                       compress_type=zipfile.ZIP_STORED)
         epub.writestr("META-INF/container.xml",
@@ -559,7 +602,14 @@ def fb2_to_epub(fb2_path: Path):
             b = binaries.get(bid)
             if not b:
                 continue
-            epub.writestr(f"OEBPS/images/{bid}.{ext}", b["data"])
+            # картинки обычно уже сжаты (jpg/png) — не пережимать; svg сжимаем
+            img_name = f"OEBPS/images/{bid}.{ext}"
+            if ext.lower() != "svg":
+                zi = zipfile.ZipInfo(img_name)
+                zi.compress_type = zipfile.ZIP_STORED
+                epub.writestr(zi, b["data"])
+            else:
+                epub.writestr(img_name, b["data"])
             manifest.append({"id": f"img_{bid}", "href": f"images/{bid}.{ext}",
                              "mediaType": b["mime"]})
 
@@ -580,8 +630,17 @@ def find_books(base: Path):
     return books
 
 
+def _convert_one(book: Path):
+    """Воркер: одна книга → (book, data|None, repaired, err)."""
+    try:
+        data, repaired = fb2_to_epub(book)
+        return (book, data, repaired, None)
+    except Exception as e:  # noqa: BLE001
+        return (book, None, False, str(e))
+
+
 def convert_batch(input_path: Path, output: Path, keep_structure=False,
-                  include_fb2=False):
+                  include_fb2=False, jobs=None):
     tmp = None
     if input_path.is_dir():
         base = input_path
@@ -604,10 +663,20 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
     if not books:
         raise SystemExit(f"В {input_path} не найдено ни одного .fb2/.xml файла")
 
+    # Параллельная конвертация: по книге на ядро (пул процессов — только
+    # когда книг больше одной; stdlib-only сохраняется).
+    n_workers = jobs if jobs else min(os.cpu_count() or 1, len(books))
+    if n_workers > 1 and len(books) > 1:
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            converted = list(ex.map(_convert_one, books))
+    else:
+        converted = [_convert_one(b) for b in books]
+
     results = {"ok": [], "fail": []}
     seen_names = set()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as out:
-        for book in books:
+    # EPUB уже deflate-нут — во внешнем zip храним без пережатия
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as out:
+        for book, data, repaired, err in converted:
             rel_dir = book.parent.relative_to(base)
             arc_dir = rel_dir  # samaya structura papok
             epub_name = slugify(_title_of(book) or book.stem) + ".epub"
@@ -620,8 +689,10 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
                 n += 1
             seen_names.add(key)
             arcname = str(arc_dir / epub_name) if str(arc_dir) != "." else epub_name
-            try:
-                data, repaired = fb2_to_epub(book)
+            if data is None:
+                results["fail"].append((str(book.relative_to(base)), err))
+                print(f"  [!] {book.relative_to(base)}: {err}", file=sys.stderr)
+            else:
                 out.writestr(arcname, data)
                 if include_fb2:
                     fb2_rel = str(arc_dir / book.name) if str(arc_dir) != "." else book.name
@@ -629,9 +700,6 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
                 results["ok"].append(
                     (str(book.relative_to(base)), arcname, repaired)
                 )
-            except Exception as e:  # noqa: BLE001
-                results["fail"].append((str(book.relative_to(base)), str(e)))
-                print(f"  [!] {book.relative_to(base)}: {e}", file=sys.stderr)
 
     if tmp:
         tmp.cleanup()
@@ -665,6 +733,8 @@ def main():
                     help="не отбрасывать единственную корневую папку во входном zip")
     ap.add_argument("--include-fb2", action="store_true",
                     help="класть исходные .fb2 в выходной архив")
+    ap.add_argument("-j", "--jobs", type=int, default=None,
+                    help="число процессов конвертации (по умолчанию — все ядра)")
     args = ap.parse_args()
 
     input_path = Path(args.input).expanduser()
@@ -680,7 +750,8 @@ def main():
 
     results = convert_batch(input_path, output,
                             keep_structure=args.keep_structure,
-                            include_fb2=args.include_fb2)
+                            include_fb2=args.include_fb2,
+                            jobs=args.jobs)
 
     ok = results["ok"]
     clean = [(s, a) for s, a, r in ok if not r]

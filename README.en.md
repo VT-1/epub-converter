@@ -23,6 +23,8 @@ no servers. 🚀
   "repaired"
 - **Three-group report**: ✓ converted / ↻ repaired / ✗ failed — in both the
   web UI and the CLI
+- **Parallel conversion**: books are spread across Web Workers (browser) or
+  processes (CLI, `-j` flag) — all cores engaged
 - 100% local — your books never leave your computer
 - No installs, no dependencies, no backend; works offline — just open the
   HTML file
@@ -52,7 +54,8 @@ python3 fb2_batch_convert.py books.zip -o result.zip
 
 Options: `-o` — output path; `--keep-structure` — keep a single root folder
 of the input zip; `--include-fb2` — also include the sources next to the
-EPUBs. Exit code 1 if some files failed to convert.
+EPUBs; `-j N` — number of conversion processes (default: all cores).
+Exit code 1 if some files failed to convert.
 
 ## Differences from the original
 - EPUB names come from `<book-title>` via a slugify that **preserves
@@ -61,10 +64,16 @@ EPUBs. Exit code 1 if some files failed to convert.
 - **Damaged FB2 are repaired instead of skipped**: byte-level NUL strip
   (64 KiB write-failure holes), truncated tails, missing `<body>`/prolog,
   unbalanced nesting (a closer first closes the openers "above" it), C0
-  control chars; encoding fallback by minimal U+FFFD count (declared →
-  utf-8 → cp1251 → koi8-r → iso-8859-5) trusting the declared encoding at
-  ≤0.5% U+FFFD; title from the filename when `<book-title>` is missing.
-  Files converted after repair are marked "repaired".
+  control chars, bare `<` in text (ASCII art, quotes) → `&lt;`; encoding
+  fallback by minimal U+FFFD count (declared → utf-8 → cp1251 → koi8-r →
+  iso-8859-5) trusting the declared encoding at ≤0.5% U+FFFD; title from
+  the filename when `<book-title>` is missing. Files converted after
+  repair are marked "repaired".
+- **Speed**: books are converted in parallel — Web Workers in the browser
+  (the main thread only parses/extracts), processes in the CLI; EPUBs are
+  stored in the outer archive without re-compression (already deflated),
+  jpg/png images are not re-deflated, DEFLATE level 6 instead of 9.
+  Roughly 5× faster on a 20-book pack.
 - **Three-group report**: ✓ converted / ↻ repaired / ✗ failed — the web UI
   and the CLI print the same.
 - If a zip has exactly one root folder and no files in the root, it is

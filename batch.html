@@ -465,6 +465,39 @@
                 return { text: best ? best.text.replace(/^\uFEFF/, "") : "", hadNul };
             }
 
+            // «Голые» < в тексте (ASCII-арт, кавычки «<Ах вы!>») —
+            // escaping в &lt;: тег может начинаться только с ASCII-буквы,
+            // /, ! или ?; всё остальное после < — текст.
+            // RegEx literals — ВНУТРИ функции: worker-скрипт собирается
+            // через toString(), внешние const в него не попадут.
+            function escapeBareLt(t) {
+                if (!t.includes("<")) return t;
+                const bareTagRe =
+                    /<(?:!--[\s\S]*?-->|![A-Za-z][^>]*|\?[\s\S]*?\?|\/?(?:[A-Za-z_:][\w:.-]*(?:\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'))*\s*\/?))>/gy;
+                let out = "";
+                let i = 0;
+                let changed = false;
+                while (i < t.length) {
+                    const j = t.indexOf("<", i);
+                    if (j === -1) {
+                        out += t.slice(i);
+                        break;
+                    }
+                    out += t.slice(i, j);
+                    bareTagRe.lastIndex = j;
+                    const m = bareTagRe.exec(t);
+                    if (m) {
+                        out += m[0];
+                        i = j + m[0].length;
+                    } else {
+                        out += "&lt;";
+                        changed = true;
+                        i = j + 1;
+                    }
+                }
+                return changed ? out : t;
+            }
+
             // ===== Восстановление повреждённых FB2 =====
             // 1) NUL/BOM-паддинг в начале; 2) XML-пролог; 3) корень+<body>,
             // если <FictionBook> отсутствует; 4) балансировка: сиротские
@@ -480,6 +513,12 @@
                 );
                 if (ctrl !== t) {
                     t = ctrl;
+                    repaired = true;
+                }
+                // «голые» < в тексте → &lt;
+                const esc = escapeBareLt(t);
+                if (esc !== t) {
+                    t = esc;
                     repaired = true;
                 }
                 if (!/^\s*<\?xml/.test(t)) {
@@ -634,7 +673,10 @@
                 return chapters;
             }
 
-            async function convertBookToEpub(file) {
+            // ===== Фаза 1: чтение, восстановление, parse, extract =====
+            // (~1 мс на книгу: DOMParser доступен только в главном потоке).
+            // Plain-данные (meta/chapters/binaries) — structured-clone в worker.
+            async function extractBookParts(file) {
                 const { text, hadNul } =
                     await readFB2WithDeclaredEncoding(file);
                 const parser = new DOMParser();
@@ -667,16 +709,18 @@
                         b.getAttribute("content-type") || "image/jpeg"
                     ).toLowerCase();
                     const base64 = (b.textContent || "").replace(/\s+/g, "");
-                    binaries[id] = {
-                        mime,
-                        base64,
-                        ext: mimeToExt(mime),
-                    };
+                    binaries[id] = { mime, base64, ext: mimeToExt(mime) };
                 });
                 const chapters = extractChapters(xmlDoc, binaries);
                 if (!chapters.length)
                     throw new Error("в FB2 не найдено ни одной контент-секции");
+                return { meta, chapters, binaries, repaired };
+            }
 
+            // ===== Фаза 2: сборка EPUB (Web Workers, параллельно) =====
+            async function buildEpubFromParts(parts) {
+                const { meta, chapters, binaries } = parts;
+                let repaired = parts.repaired;
                 const lang = (meta.language || "en").toLowerCase();
                 const zip = new JSZip();
                 zip.file("mimetype", "application/epub+zip", {
@@ -744,9 +788,12 @@
                     }
                     const bin = binaries[id];
                     if (!bin) continue;
+                    // Картинки обычно уже сжаты (jpg/png) — не пережимать;
+                    // svg, наоборот, сжимаем.
                     imagesFolder.file(
                         `${id}.${ext}`,
                         base64ToUint8Array(bin.base64),
+                        ext === "svg" ? undefined : { compression: "STORE" },
                     );
                     manifestItems.push({
                         id: `img_${id}`,
@@ -783,7 +830,7 @@
                 const bytes = await zip.generateAsync({
                     type: "uint8array",
                     compression: "DEFLATE",
-                    compressionOptions: { level: 9 },
+                    compressionOptions: { level: 6 },
                 });
                 return {
                     bytes,
@@ -793,6 +840,168 @@
             }
 
             // ===== Batch driver =====
+            // Двухфазная конвертация с конвейером:
+            //   фаза 1 (главный поток): read → repair → DOMParser → extract
+            //     (~19 мс на книгу; DOMParser живёт только в главном потоке);
+            //   фаза 2 (Web Workers):  сборка EPUB + deflate —=N книг
+            //     параллельно (по одной на ядро).
+            // Фаза 1 идёт по книге и сразу передаёт parts ближайшему
+            // свободному worker'у, поэтому wall time ≈ max(фазы), а не сумма.
+            // Worker-скрипт собирается из тех же функций через toString().
+            // Внешний zip STORE: EPUB уже deflate-нут внутри.
+            // Без Workers — последовательный fallback в главном потоке.
+            function buildWorkerSource() {
+                const fns = [
+                    buildEpubFromParts,
+                    wrapAsXHTML,
+                    buildNavXHTML,
+                    buildContentOpf,
+                    escapeXML,
+                    mimeToExt,
+                    base64ToUint8Array,
+                    slugify,
+                    generateUUIDv4,
+                ];
+                return [
+                    'importScripts("https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js");',
+                    `const STYLES_CSS = ${JSON.stringify(STYLES_CSS)};`,
+                    ...fns.map((f) => f.toString()),
+                    [
+                        "self.onmessage = async (e) => {",
+                        "    const { id, parts } = e.data;",
+                        "    try {",
+                        "        const res = await buildEpubFromParts(parts);",
+                        "        self.postMessage(",
+                        "            { id, ok: true, bytes: res.bytes, epubName: res.epubName, repaired: res.repaired },",
+                        "            [res.bytes.buffer],",
+                        "        );",
+                        "    } catch (err) {",
+                        "        self.postMessage({ id, ok: false, err: (err && err.message) || String(err) });",
+                        "    }",
+                        "};",
+                    ].join("\n"),
+                ].join("\n;\n");
+            }
+
+            async function convertPipelined(fb2books, onProgress) {
+                const n = fb2books.length;
+                const workersCount = Math.max(
+                    1,
+                    Math.min(navigator.hardwareConcurrency || 4, n),
+                );
+                const blobUrl = URL.createObjectURL(
+                    new Blob([buildWorkerSource()], {
+                        type: "text/javascript",
+                    }),
+                );
+                const partsList = new Array(n);
+                const results = new Array(n).fill(null);
+                const idle = [];
+                const queue = [];
+                const workers = [];
+                let finished = 0;
+                let nextExtract = 0;
+                let resolveAll;
+                const allDone = new Promise((r) => (resolveAll = r));
+                const checkDone = () => {
+                    if (finished === n) resolveAll();
+                };
+
+                const offerTask = (i) => {
+                    const wk = idle.pop();
+                    if (wk) {
+                        wk.__task = i;
+                        wk.postMessage({ id: i, parts: partsList[i].parts });
+                    } else {
+                        queue.push(i);
+                    }
+                };
+                const pump = () => {
+                    while (queue.length && idle.length)
+                        offerTask(queue.shift());
+                };
+                const mkWorker = () => {
+                    const wk = new Worker(blobUrl);
+                    wk.__task = -1;
+                    wk.__dead = false;
+                    wk.onmessage = (e) => {
+                        const r = e.data;
+                        results[r.id] = r;
+                        finished++;
+                        onProgress(finished, n);
+                        wk.__task = -1;
+                        idle.push(wk);
+                        pump();
+                        checkDone();
+                    };
+                    wk.onerror = (ev) => {
+                        const t = wk.__task;
+                        if (t >= 0 && results[t] === null) {
+                            results[t] = {
+                                ok: false,
+                                err:
+                                    "worker: " +
+                                    (ev.message || "ошибка"),
+                            };
+                            finished++;
+                        }
+                        wk.__dead = true;
+                        wk.terminate();
+                        // все worker'ы мертвы, а работа осталась —
+                        // помечаем остаток как «worker недоступен»
+                        const alive = workers.filter((w) => !w.__dead);
+                        if (!alive.length && finished < n) {
+                            for (let i = 0; i < n; i++)
+                                if (
+                                    results[i] === null &&
+                                    !(partsList[i] && partsList[i].err)
+                                )
+                                    results[i] = {
+                                        ok: false,
+                                        err: "worker: " + (ev.message || "ошибка"),
+                                    };
+                            finished = n;
+                        }
+                        checkDone();
+                    };
+                    workers.push(wk);
+                    idle.push(wk);
+                    return wk;
+                };
+                for (let w = 0; w < workersCount; w++) mkWorker();
+
+                // Фаза 1 в главном потоке — накладывается на фазу 2
+                (async () => {
+                    while (nextExtract < n) {
+                        const i = nextExtract++;
+                        const b = fb2books[i];
+                        try {
+                            partsList[i] = {
+                                parts: await extractBookParts(b.file),
+                            };
+                            offerTask(i);
+                        } catch (err) {
+                            partsList[i] = {
+                                err: err.message || String(err),
+                            };
+                            finished++;
+                            onProgress(finished, n);
+                            checkDone();
+                        }
+                    }
+                })();
+
+                try {
+                    await allDone;
+                } finally {
+                    workers.forEach((wk) => {
+                        if (!wk.__dead) wk.terminate();
+                    });
+                    URL.revokeObjectURL(blobUrl);
+                }
+                return { partsList, results };
+            }
+
             async function processBooks(books, outZipStem) {
                 hideError();
                 resultsDiv.classList.add("hidden");
@@ -805,105 +1014,153 @@
                 );
                 if (!fb2books.length) {
                     showError(
-                        "В входе нет ни одного .fb2 или .xml файла " +
-                            `(всего entrей: ${books.length}).`,
+                        "В входе нет ни одного .fb2 или .xml-файла " +
+                            `(файлов всего: ${books.length}).`,
                     );
                     return;
                 }
 
                 showProgress(2, `Найдено книг: ${fb2books.length}`);
+                const n = fb2books.length;
+                const tick = (done) =>
+                    updateProgress(
+                        2 + Math.round((done / n) * 96),
+                        `${done}/${n}`,
+                    );
+
+                let partsList;
+                let results;
+                try {
+                    ({ partsList, results } = await convertPipelined(
+                        fb2books,
+                        tick,
+                    ));
+                } catch (e) {
+                    // Workers недоступны — полностью последовательно
+                    partsList = new Array(n);
+                    results = new Array(n);
+                    for (let i = 0; i < n; i++) {
+                        const b = fb2books[i];
+                        try {
+                            partsList[i] = {
+                                parts: await extractBookParts(b.file),
+                            };
+                            const res = await buildEpubFromParts(
+                                partsList[i].parts,
+                            );
+                            results[i] = {
+                                ok: true,
+                                bytes: res.bytes,
+                                epubName: res.epubName,
+                                repaired: res.repaired,
+                            };
+                        } catch (err) {
+                            partsList[i] =
+                                partsList[i] || {
+                                    err: err.message || String(err),
+                                };
+                            results[i] = {
+                                ok: false,
+                                err: err.message || String(err),
+                            };
+                        }
+                        tick(i + 1);
+                    }
+                }
+
+                // Имена и внешний zip — в порядке входа: дедуп детерминирован
                 const outZip = new JSZip();
                 const seen = new Set();
                 const ok = [];
                 const fail = [];
                 let repairedCount = 0;
-
-                for (let i = 0; i < fb2books.length; i++) {
+                for (let i = 0; i < n; i++) {
                     const b = fb2books[i];
-                    const parts = b.path.split("/");
-                    const dir = parts.slice(0, -1).join("/");
-                    let epubName;
-                    let res = null;
-                    try {
-                        res = await convertBookToEpub(b.file);
-                        epubName = res.epubName;
-                    } catch (err) {
-                        fail.push({ path: b.path, err: err.message || String(err) });
-                        updateProgress(
-                            2 + Math.round(((i + 1) / fb2books.length) * 96),
-                            `${i + 1}/${fb2books.length}`,
-                        );
+                    const p = partsList[i] || {};
+                    const r = results[i];
+                    if (p.err) {
+                        fail.push({ path: b.path, err: p.err });
                         continue;
                     }
-                    // dedupe names inside one folder
+                    if (!r || !r.ok) {
+                        fail.push({
+                            path: b.path,
+                            err: (r && r.err) || "неизвестная ошибка",
+                        });
+                        continue;
+                    }
+                    const parts = b.path.split("/");
+                    const dir = parts.slice(0, -1).join("/");
+                    let epubName = r.epubName;
+                    // дедупликация имён в одной папке
                     let key = dir + "/" + epubName;
-                    let n = 2;
+                    let n2 = 2;
                     const stem = epubName.replace(/\.epub$/i, "");
                     while (seen.has(key)) {
-                        epubName = `${stem}_${n}.epub`;
+                        epubName = `${stem}_${n2}.epub`;
                         key = dir + "/" + epubName;
-                        n++;
+                        n2++;
                     }
                     seen.add(key);
                     const arc = dir ? `${dir}/${epubName}` : epubName;
-                    outZip.file(arc, res.bytes);
-                    if (res.repaired) repairedCount++;
-                    ok.push({ from: b.path, to: arc, repaired: res.repaired });
-                    updateProgress(
-                        2 + Math.round(((i + 1) / fb2books.length) * 96),
-                        `${i + 1}/${fb2books.length}: ${b.path}`,
-                    );
+                    // EPUB уже deflate-нут — храним без пережатия
+                    outZip.file(arc, r.bytes, { compression: "STORE" });
+                    if (r.repaired) repairedCount++;
+                    ok.push({ from: b.path, to: arc, repaired: r.repaired });
                 }
 
                 showProgress(99, "Упаковываю…");
                 outBlob = await outZip.generateAsync({
                     type: "blob",
-                    compression: "DEFLATE",
-                    compressionOptions: { level: 9 },
+                    compression: "STORE",
                 });
                 const zipName = `${
-                    (outZipStem || "books")
-                        .replace(/[^\p{L}\p{N}\s._-]+/gu, "")
-                        .trim() || "books"
-                }.zip`;
-                downloadBtn.href = URL.createObjectURL(outBlob);
-                downloadBtn.download = zipName;
+                    outZipStem || "книги"
+                }_epub.zip`.replace(/[\/]+/g, "_");
                 downloadBtn.textContent = `Скачать ${zipName} (${formatFileSize(outBlob.size)})`;
+                downloadBtn.onclick = () => {
+                    const a = document.createElement("a");
+                    a.href = URL.createObjectURL(outBlob);
+                    a.download = zipName;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+                };
+                downloadBtn.classList.remove("hidden");
 
-                summaryDiv.className =
-                    ok.length && !fail.length
-                        ? "p-4 rounded-lg border text-sm font-medium bg-green-50 border-green-300 text-green-800"
-                        : ok.length
-                          ? "p-4 rounded-lg border text-sm font-medium bg-yellow-50 border-yellow-300 text-yellow-800"
-                          : "p-4 rounded-lg border text-sm font-medium bg-red-50 border-red-300 text-red-800";
-                summaryDiv.textContent = `Готово: ${ok.length} сконвертировано${
-                    repairedCount
+                // Три группы: чисто / восстановлено / ошибки
+                summaryDiv.textContent =
+                    `Готово: ${ok.length} сконвертировано` +
+                    (repairedCount
                         ? `, из них ${repairedCount} восстановлено из повреждённого FB2`
-                        : ""
-                }, ${fail.length} с ошибками. Структура папок сохранена.`;
-                const clean = ok.filter((o) => !o.repaired);
-                const repairedBooks = ok.filter((o) => o.repaired);
-                okCount.textContent = clean.length;
-                repCount.textContent = repairedBooks.length;
-                failCount.textContent = fail.length;
-                okGroup.classList.toggle("hidden", !clean.length);
-                repGroup.classList.toggle("hidden", !repairedBooks.length);
-                failGroup.classList.toggle("hidden", !fail.length);
-                clean.forEach((o) => {
+                        : "") +
+                    (fail.length ? `, ${fail.length} с ошибками` : "");
+                okCount.textContent = `✓ Успешно (${ok.length})`;
+                ok.forEach((o) => {
                     const li = document.createElement("li");
+                    if (o.repaired) li.classList.add("rep");
                     li.textContent = `${o.from} → ${o.to}`;
                     okList.appendChild(li);
                 });
-                repairedBooks.forEach((o) => {
-                    const li = document.createElement("li");
-                    li.textContent = `${o.from} → ${o.to}`;
-                    repList.appendChild(li);
-                });
+                okGroup.classList.toggle("hidden", !ok.length);
+
+                repCount.textContent = `↻ Восстановлено из повреждённого FB2 (${repairedCount})`;
+                ok
+                    .filter((o) => o.repaired)
+                    .forEach((o) => {
+                        const li = document.createElement("li");
+                        li.textContent = `${o.from} → ${o.to}`;
+                        repList.appendChild(li);
+                    });
+                repGroup.classList.toggle("hidden", !repairedCount);
+
+                failCount.textContent = `✗ С ошибкой (${fail.length})`;
                 fail.forEach((f) => {
                     const li = document.createElement("li");
                     li.textContent = `${f.path}: ${f.err}`;
                     failList.appendChild(li);
                 });
+                failGroup.classList.toggle("hidden", !fail.length);
+
                 resultsDiv.classList.remove("hidden");
                 updateProgress(100, "100%");
                 setTimeout(hideProgress, 600);
