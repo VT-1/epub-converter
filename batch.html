@@ -393,25 +393,109 @@
 
             // ===== FB2 → EPUB (порт convertToEpub из converter.html) =====
 
+            // Чтение FB2: sniff declared encoding; еслиLossless-декодирования
+            // нет — выбираем кодировку с минимумом U+FFFD (cp1251/koi8/…).
             async function readFB2WithDeclaredEncoding(file) {
                 const buf = await file.arrayBuffer();
                 const bytes = new Uint8Array(buf);
                 const headAscii = Array.from(bytes.slice(0, 1024))
                     .map((b) => String.fromCharCode(b))
                     .join("");
-                const m = headAscii.match(
-                    /encoding\s*=\s*["']([\w\-]+)["']/i,
-                );
-                const enc = (m ? m[1] : "utf-8").toLowerCase();
-                const decoder = new TextDecoder(enc);
-                return decoder.decode(bytes);
+                const m = headAscii.match(/encoding\s*=\s*["']([\w\-]+)["']/i);
+                const candidates = [];
+                if (m) candidates.push(m[1].toLowerCase());
+                candidates.push("utf-8", "windows-1251", "koi8-r", "iso-8859-5");
+                let best = null;
+                for (const enc of candidates) {
+                    let text;
+                    try {
+                        text = new TextDecoder(enc).decode(bytes);
+                    } catch (e) {
+                        continue; // неизвестная метка кодировки
+                    }
+                    const bad = (text.match(/\uFFFD/g) || []).length;
+                    if (bad === 0) return text.replace(/^\uFEFF/, "");
+                    if (best === null || bad < best.bad) best = { text, bad };
+                }
+                return best ? best.text.replace(/^\uFEFF/, "") : "";
             }
 
-            function extractMetadata(xmlDoc) {
+            // ===== Восстановление повреждённых FB2 =====
+            // 1) NUL/BOM-паддинг в начале; 2) XML-пролог; 3) корень+<body>,
+            // если <FictionBook> отсутствует; 4) балансировка: сиротские
+            // закрывающие teги выбрасываются, незакрытые закрываются в EOF,
+            // обрывок тега в хвосте отбрасывается.
+            function repairFB2Text(text) {
+                let t = text.replace(/^[\u0000\uFEFF]+/, "");
+                let repaired = false;
+                if (!/^\s*<\?xml/.test(t)) {
+                    t = '<?xml version="1.0" encoding="UTF-8"?>\n' + t;
+                    repaired = true;
+                }
+                if (!/<FictionBook[\s>]/.test(t)) {
+                    // корень+<body> вставляются ПОСЛЕ пролога, не до него
+                    const m = t.match(/^\s*<\?xml[^?]*\?>/);
+                    const pos = m ? m[0].length : 0;
+                    t =
+                        t.slice(0, pos) +
+                        '<FictionBook xmlns:l="http://www.w3.org/1999/xlink"' +
+                        ' xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">' +
+                        "<body>" +
+                        t.slice(pos);
+                    repaired = true;
+                }
+                const fixed = balanceRepair(t);
+                return { text: fixed, repaired: repaired || fixed !== t };
+            }
+
+            function balanceRepair(t) {
+                const tagRe =
+                    /<(\/?)([A-Za-z][\w:.\-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/g;
+                const stack = [];
+                const out = [];
+                let last = 0;
+                let m;
+                while ((m = tagRe.exec(t)) !== null) {
+                    const slash = m[1];
+                    const name = m[2].toLowerCase();
+                    const selfClose = m[4] === "/";
+                    if (selfClose) continue; // <x/> — самобалансный
+                    let keep = true;
+                    if (slash) {
+                        let idx = -1;
+                        for (let i = stack.length - 1; i >= 0; i--) {
+                            if (stack[i].lower === name) {
+                                idx = i;
+                                break;
+                            }
+                        }
+                        if (idx === -1) keep = false; // сирота
+                        else stack.length = idx; // mis-nesting: Medium close
+                    } else {
+                        // храним оригинальный регистр: XML case-sensitive
+                        stack.push({ lower: name, orig: m[2] });
+                    }
+                    out.push(t.slice(last, m.index));
+                    if (keep) out.push(m[0]);
+                    last = m.index + m[0].length;
+                }
+                let res = out.join("") + t.slice(last);
+                // обрывок тега в самом конце (без '>' ) — отбросить
+                const lt = res.lastIndexOf("<");
+                if (lt !== -1 && !res.slice(lt).includes(">")) {
+                    res = res.slice(0, lt);
+                }
+                for (let i = stack.length - 1; i >= 0; i--) {
+                    res += "</" + stack[i].orig + ">";
+                }
+                return res;
+            }
+
+            function extractMetadata(xmlDoc, fallbackTitle) {
                 const titleInfo =
                     xmlDoc.querySelector("description > title-info") ||
                     xmlDoc.querySelector("title-info");
-                let title = "Untitled";
+                let title = fallbackTitle || "Untitled";
                 let author = "Unknown Author";
                 let language = "en";
                 let date = "";
@@ -492,10 +576,25 @@
             async function convertBookToEpub(file) {
                 const text = await readFB2WithDeclaredEncoding(file);
                 const parser = new DOMParser();
-                const xmlDoc = parser.parseFromString(text, "text/xml");
-                if (xmlDoc.querySelector("parsererror"))
-                    throw new Error("Invalid FB2/XML");
-                const meta = extractMetadata(xmlDoc);
+                const parse = (s) => parser.parseFromString(s, "text/xml");
+                let xmlDoc = parse(text);
+                let repaired = false;
+                if (xmlDoc.querySelector("parsererror")) {
+                    const fixed = repairFB2Text(text);
+                    xmlDoc = parse(fixed.text);
+                    repaired =
+                        fixed.repaired &&
+                        !xmlDoc.querySelector("parsererror");
+                    if (xmlDoc.querySelector("parsererror"))
+                        throw new Error("Invalid FB2/XML");
+                }
+                // Fallback-заголовок из имени файла, если нет <book-title>
+                const fallbackTitle =
+                    file.name
+                        .replace(/\.[^.]+$/, "")
+                        .replace(/_+/g, " ")
+                        .trim() || "Untitled";
+                const meta = extractMetadata(xmlDoc, fallbackTitle);
                 // binaries
                 const binaries = {};
                 xmlDoc.querySelectorAll("binary[id]").forEach((b) => {
@@ -625,6 +724,7 @@
                 return {
                     bytes,
                     epubName: `${slugify(meta.title || "book")}.epub`,
+                    repaired,
                 };
             }
 
@@ -651,6 +751,7 @@
                 const seen = new Set();
                 const ok = [];
                 const fail = [];
+                let repairedCount = 0;
 
                 for (let i = 0; i < fb2books.length; i++) {
                     const b = fb2books[i];
@@ -681,7 +782,8 @@
                     seen.add(key);
                     const arc = dir ? `${dir}/${epubName}` : epubName;
                     outZip.file(arc, res.bytes);
-                    ok.push({ from: b.path, to: arc });
+                    if (res.repaired) repairedCount++;
+                    ok.push({ from: b.path, to: arc, repaired: res.repaired });
                     updateProgress(
                         2 + Math.round(((i + 1) / fb2books.length) * 96),
                         `${i + 1}/${fb2books.length}: ${b.path}`,
@@ -709,10 +811,16 @@
                         : ok.length
                           ? "p-4 rounded-lg border text-sm font-medium bg-yellow-50 border-yellow-300 text-yellow-800"
                           : "p-4 rounded-lg border text-sm font-medium bg-red-50 border-red-300 text-red-800";
-                summaryDiv.textContent = `Готово: ${ok.length} сконвертировано, ${fail.length} с ошибками. Структура папок сохранена.`;
+                summaryDiv.textContent = `Готово: ${ok.length} сконвертировано${
+                    repairedCount
+                        ? `, из них ${repairedCount} восстановлено из повреждённого FB2`
+                        : ""
+                }, ${fail.length} с ошибками. Структура папок сохранена.`;
                 ok.forEach((o) => {
                     const li = document.createElement("li");
-                    li.textContent = `✓ ${o.from} → ${o.to}`;
+                    li.textContent =
+                        `✓ ${o.from} → ${o.to}` +
+                        (o.repaired ? " (восстановлено)" : "");
                     okList.appendChild(li);
                 });
                 fail.forEach((f) => {
@@ -756,7 +864,7 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
             function formatFileSize(bytes) {
                 if (bytes < 1024) return bytes + " B";
                 const units = ["KB", "MB", "GB"];
-                let i = 0;
+                let i = -1;
                 do {
                     bytes = bytes / 1024;
                     i++;

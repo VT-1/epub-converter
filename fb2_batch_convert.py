@@ -86,17 +86,102 @@ def escape_xml(s):
 # ---------------------------------------------------------------- FB2 reading
 
 def read_fb2(path: Path) -> str:
-    """Декларируемую кодировку sniff-им по ASCII-прологу (как в JS-оригинале)."""
-    raw = path.read_bytes()
+    """Декларируемую кодировку sniff-им по ASCII-прологу (как в JS-оригинале);
+    если lossless-декодирования нет — выбираем кодировку с минимумом U+FFFD
+    (cp1251/koi8-r/…). NUL-паддинг в начале отбрасывается."""
+    raw = path.read_bytes().lstrip(b"\x00")
     head = raw[:1024].decode("ascii", errors="replace")
     m = re.search(r"encoding\s*=\s*[\"']([\w\-]+)[\"']", head, re.I)
-    enc = (m.group(1) if m else "utf-8").lower()
-    for candidate in (enc, "utf-8", "windows-1251", "cp1251"):
-        try:
-            return raw.decode(candidate)
-        except (UnicodeDecodeError, LookupError):
+    candidates = []
+    if m:
+        candidates.append(m.group(1))
+    candidates += ["utf-8", "windows-1251", "koi8-r", "iso-8859-5"]
+    best = None
+    seen = set()
+    for enc in candidates:
+        if enc.lower() in seen:
             continue
-    return raw.decode("utf-8", errors="replace")
+        seen.add(enc.lower())
+        try:
+            text = raw.decode(enc, errors="replace")
+        except LookupError:
+            continue
+        bad = text.count("\ufffd")
+        if bad == 0:
+            return text.lstrip("\ufeff")
+        if best is None or bad < best[0]:
+            best = (bad, text)
+    return best[1].lstrip("\ufeff") if best else ""
+
+
+# ---------------------------------------------------------------- repair
+
+TAG_RE = re.compile(r"<(/?)([A-Za-z][\w:.\-]*)((?:\"[^\"]*\"|'[^']*'|[^>\"])*?)(/?)>")
+
+
+def balance_repair(t: str) -> str:
+    """Сиротские закрывающие теги выбрасываются, незакрытые закрываются в EOF,
+    обрывок тега в хвосте отбрасывается (порт JS balanceRepair)."""
+    stack, out, last = [], [], 0
+    for m in TAG_RE.finditer(t):
+        slash = m.group(1)
+        name = m.group(2).lower()
+        selfclose = m.group(4) == "/"
+        if selfclose:
+            continue
+        keep = True
+        if slash:
+            idx = next(
+                (
+                    i
+                    for i in range(len(stack) - 1, -1, -1)
+                    if stack[i][0] == name
+                ),
+                None,
+            )
+            if idx is None:
+                keep = False
+            else:
+                del stack[idx:]
+        else:
+            # храним оригинальный регистр: XML case-sensitive
+            stack.append((name, m.group(2)))
+        out.append(t[last:m.start()])
+        if keep:
+            out.append(m.group(0))
+        last = m.end()
+    res = "".join(out) + t[last:]
+    lt = res.rfind("<")
+    if lt != -1 and ">" not in res[lt:]:
+        res = res[:lt]
+    for _lower, orig in reversed(stack):
+        res += f"</{orig}>"
+    return res
+
+
+def repair_fb2(text: str):
+    """Восстановление повреждённого FB2 → (исправленный_текст, восстановлено).
+
+    1) NUL/BOM-паддинг; 2) XML-пролог; 3) корень+<body>, если <FictionBook>
+    отсутствует; 4) балансировка тегов."""
+    t = text.lstrip("\x00\ufeff")
+    repaired = False
+    if not re.match(r"\s*<\?xml", t):
+        t = '<?xml version="1.0" encoding="UTF-8"?>\n' + t
+        repaired = True
+    if not re.search(r"<FictionBook[\s>]", t):
+        # корень+<body> вставляются ПОСЛЕ пролога, не до него
+        m = re.match(r"\s*<\?xml[^?]*\?>", t)
+        pos = m.end() if m else 0
+        t = (
+            t[:pos]
+            + '<FictionBook xmlns:l="http://www.w3.org/1999/xlink"'
+              ' xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><body>'
+            + t[pos:]
+        )
+        repaired = True
+    fixed = balance_repair(t)
+    return fixed, (repaired or fixed != t)
 
 
 def mime_to_ext(mime: str) -> str:
@@ -236,9 +321,10 @@ def collect_binaries(root):
     return binaries
 
 
-def extract_metadata(root):
+def extract_metadata(root, fallback_title=None):
     title_info = next((e for e in root.iter() if ln(e.tag) == "title-info"), None)
-    title, author, lang, date = "Untitled", "Unknown Author", "en", ""
+    title = fallback_title or "Untitled"
+    author, lang, date = "Unknown Author", "en", ""
     if title_info is not None:
         bt = next((e for e in title_info.iter() if ln(e.tag) == "book-title"), None)
         if bt is not None and (bt.text or "").strip():
@@ -388,15 +474,23 @@ def build_content_opf(meta, manifest_items, spine_ids):
 </package>"""
 
 
-def fb2_to_epub(fb2_path: Path) -> bytes:
-    """Конвертация одного FB2 в EPUB-байты. Бросает ValueError при ошибке."""
+def fb2_to_epub(fb2_path: Path):
+    """Конвертация одного FB2 в EPUB-байты → (bytes, repaired).
+    Бросает ValueError при ошибке."""
     text = read_fb2(fb2_path)
+    repaired = False
     try:
         root = ET.fromstring(text)
-    except ET.ParseError as e:
-        raise ValueError(f"невалидный XML: {e}") from e
-
-    meta = extract_metadata(root)
+    except ET.ParseError:
+        fixed, repaired = repair_fb2(text)
+        try:
+            root = ET.fromstring(fixed)
+        except ET.ParseError as e:
+            raise ValueError(
+                f"невалидный XML (и после восстановления): {e}"
+            ) from e
+    fallback_title = fb2_path.stem.replace("_", " ").strip() or "Untitled"
+    meta = extract_metadata(root, fallback_title)
     binaries = collect_binaries(root)
     chapters = extract_chapters(root, binaries)
     if not chapters:
@@ -450,7 +544,7 @@ def fb2_to_epub(fb2_path: Path) -> bytes:
                          "mediaType": "application/xhtml+xml",
                          "properties": "nav"})
         epub.writestr("OEBPS/content.opf", build_content_opf(meta, manifest, spine))
-    return buf.getvalue()
+    return buf.getvalue(), repaired
 
 # ---------------------------------------------------------------- batch driver
 
@@ -503,12 +597,14 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
             seen_names.add(key)
             arcname = str(arc_dir / epub_name) if str(arc_dir) != "." else epub_name
             try:
-                data = fb2_to_epub(book)
+                data, repaired = fb2_to_epub(book)
                 out.writestr(arcname, data)
                 if include_fb2:
                     fb2_rel = str(arc_dir / book.name) if str(arc_dir) != "." else book.name
                     out.write(book, fb2_rel)
-                results["ok"].append((str(book.relative_to(base)), arcname))
+                results["ok"].append(
+                    (str(book.relative_to(base)), arcname, repaired)
+                )
             except Exception as e:  # noqa: BLE001
                 results["fail"].append((str(book.relative_to(base)), str(e)))
                 print(f"  [!] {book.relative_to(base)}: {e}", file=sys.stderr)
@@ -562,11 +658,20 @@ def main():
                             keep_structure=args.keep_structure,
                             include_fb2=args.include_fb2)
 
-    print(f"\nГотово: {len(results['ok'])} сконвертировано, "
-          f"{len(results['fail'])} с ошибками")
+    ok = results["ok"]
+    repaired_n = sum(1 for _, _, r in ok if r)
+    repaired_note = (
+        f" (из них {repaired_n} восстановлено из повреждённого FB2)"
+        if repaired_n
+        else ""
+    )
+    print(
+        f"\nГотово: {len(ok)} сконвертировано{repaired_note}, "
+        f"{len(results['fail'])} с ошибками"
+    )
     print(f"Архив: {output} ({output.stat().st_size / 1024:.0f} КБ)")
-    for src, arc in results["ok"]:
-        print(f"  [ok] {src} -> {arc}")
+    for src, arc, repaired in ok:
+        print(f"  [ok] {src} -> {arc}" + (" (восстановлено)" if repaired else ""))
     for src, err in results["fail"]:
         print(f"  [!!] {src}: {err}")
     return 0 if not results["fail"] else 1
