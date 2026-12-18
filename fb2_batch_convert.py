@@ -126,15 +126,24 @@ def decode_fb2(raw: bytes) -> str:
 
 
 def book_bytes(path: Path) -> bytes:
-    """Байты FB2: .fb2/.xml напрямую, .fb2.zip — первый .fb2/.xml внутри."""
+    """Байты FB2: .fb2/.xml напрямую, .fb2.zip — первый .fb2/.xml внутри.
+
+    Если совпадения по имени нет (7-Zip/Флибуста пишут cp866-имя без
+    UTF-8-флага) — берём архив из одного файла, либо ищем FB2 по
+    содержимому (<?xml / <FictionBook)."""
     if path.name.lower().endswith(".fb2.zip"):
         with zipfile.ZipFile(path) as zf:
-            for info in zf.infolist():
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            for info in infos:
                 n = info.filename.lower()
-                if not info.is_dir() and (
-                    n.endswith(".fb2") or n.endswith(".xml")
-                ):
+                if n.endswith(".fb2") or n.endswith(".xml"):
                     return zf.read(info)
+            if len(infos) == 1:
+                return zf.read(infos[0])
+            for info in infos:
+                data = zf.read(info)
+                if b"<?xml" in data[:512] or b"<FictionBook" in data:
+                    return data
         raise ValueError("в .fb2.zip нет ни одного .fb2/.xml файла")
     return path.read_bytes()
 

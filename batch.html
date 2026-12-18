@@ -1140,14 +1140,38 @@
                         const zip = await JSZip.loadAsync(
                             await b.file.arrayBuffer(),
                         );
+                        const files = [];
                         zip.forEach((relPath, f) => {
-                            if (
-                                !inner &&
-                                !f.dir &&
-                                /\.(fb2|xml)$/i.test(relPath)
-                            )
-                                inner = { relPath, f };
+                            if (!f.dir) files.push({ relPath, f });
                         });
+                        // 1) по имени — zip-архивы с UTF-8-флагом
+                        inner =
+                            files.find((e) =>
+                                /\.(fb2|xml)$/i.test(e.relPath),
+                            ) || null;
+                        // 2) 7-Zip/Флибуста пишут cp866-имя без UTF-8-флага:
+                        // JSZip его ковертит,extension съедается (последний
+                        // знак cp866 = lead-байт). Архив из одного файла —
+                        // берём его.
+                        if (!inner && files.length === 1) inner = files[0];
+                        // 3) несколько файлов без совпадения по имени — ищем
+                        // FB2 по содержимому (<?xml / <FictionBook)
+                        if (!inner) {
+                            for (const e of files) {
+                                const head = (
+                                    await e.f.async("uint8array")
+                                ).slice(0, 512);
+                                const s = new TextDecoder("utf-8", {
+                                    fatal: false,
+                                }).decode(head);
+                                if (
+                                    /<\?xml|<FictionBook/i.test(s)
+                                ) {
+                                    inner = e;
+                                    break;
+                                }
+                            }
+                        }
                     } catch {
                         /* битый архив → inner остаётся null */
                     }
