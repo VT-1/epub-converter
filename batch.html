@@ -91,7 +91,7 @@
                     >
                         <label
                             class="inline-flex items-center gap-1.5 cursor-pointer select-none"
-                            title="Тяжёлые книги: картинки уменьшаются до 1024 px по большей стороне и пережимаются в JPEG (качество 75%). PNG с прозрачностью остаются PNG, SVG не трогается."
+                            title="Тяжёлые книги: картинки уменьшаются до 1024 px по большей стороне и пережимаются в JPEG (качество 75%). PNG с прозрачностью остаются PNG, SVG не трогается. Для слабых ESP32-ридеров: Xteink X3, Xteink X4, Xteink X4 Pro, Xteink X4 Classic, Seeed Studio Sticky, EEGO Reader A4, BOOX Picco (и других на ESP32)."
                         >
                             <input
                                 type="checkbox"
@@ -273,7 +273,10 @@
 
             // ===== Events =====
             dropZone.addEventListener("click", (e) => {
-                if (e.target.closest("button")) return;
+                // Клик по кнопкам и по галкам (label) диалог не
+                // открывает: галка просто переключается.
+                if (e.target.closest("button") || e.target.closest("label"))
+                    return;
                 fileInput.click();
             });
             pickFilesBtn.addEventListener("click", (e) => {

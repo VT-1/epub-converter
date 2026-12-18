@@ -24,7 +24,9 @@ no servers. 🚀
 - **Lite mode for weak devices** (checkbox in the web UI): images are
   downscaled to 1024 px on the longer side and re-encoded as JPEG
   (quality 75%); transparent PNGs stay PNG, SVGs are untouched — for
-  image-heavy books
+  image-heavy books and weak ESP32-based readers (Xteink X3/X4/X4
+  Pro/X4 Classic, Seeed Studio Sticky, EEGO Reader A4, BOOX Picco and
+  others on ESP32)
 - **Text-only EPUB** (the "Text only" checkbox): conversion without any
   images — text only; in the CLI — the `--no-images` flag
 - 100% local — your books never leave your computer
