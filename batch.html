@@ -681,10 +681,15 @@
                 let author = "Unknown Author";
                 let language = "en";
                 let date = "";
+                const translators = [];
                 if (titleInfo) {
                     const titleElem = titleInfo.querySelector("book-title");
                     if (titleElem && titleElem.textContent.trim())
-                        title = titleElem.textContent.trim();
+                        // «(пер. … под ред. …)» — приписка Флибусты,
+                        // в заголовок и имя не идёт
+                        title = stripTranslationNote(
+                            titleElem.textContent.trim(),
+                        );
                     const authorElem = titleInfo.querySelector("author");
                     if (authorElem) {
                         const parts = [];
@@ -707,8 +712,24 @@
                         date =
                             dateElem.getAttribute("value") ||
                             dateElem.textContent.trim();
+                    // <translator> — в dc:contributor: информация
+                    // сохраняется, даже когда «(пер. …)» убрана из
+                    // заголовка
+                    titleInfo
+                        .querySelectorAll("translator")
+                        .forEach((te) => {
+                            const parts = [];
+                            te.querySelectorAll(
+                                "first-name, middle-name, last-name",
+                            ).forEach((nm) => {
+                                if (nm.textContent.trim())
+                                    parts.push(nm.textContent.trim());
+                            });
+                            const joined = parts.join(" ").trim();
+                            if (joined) translators.push(joined);
+                        });
                 }
-                return { title, author, language, date };
+                return { title, author, language, date, translators };
             }
 
             function extractChapters(xmlDoc, binaries) {
@@ -983,6 +1004,7 @@
                         id: "urn:uuid:" + generateUUIDv4(),
                         title: meta.title || "Untitled",
                         author: meta.author || "Unknown Author",
+                        contributors: meta.translators || [],
                         lang,
                         date:
                             meta.date ||
@@ -1341,7 +1363,12 @@
                     }
                     const parts = b.path.split("/");
                     const dir = parts.slice(0, -1).join("/");
-                    let epubName = r.epubName;
+                    // Номер из имени файла («01. …») — в EPUB-имя
+                    let epubName =
+                        withNumberPrefix(
+                            parts[parts.length - 1].replace(/\.[^.]+$/, ""),
+                            r.epubName.replace(/\.epub$/i, ""),
+                        ) + ".epub";
                     // дедупликация имён в одной папке
                     let key = dir + "/" + epubName;
                     let n2 = 2;
@@ -1683,6 +1710,7 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                 id,
                 title,
                 author,
+                contributors,
                 lang,
                 date,
                 manifestItems,
@@ -1705,7 +1733,12 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
     <dc:identifier id="pub-id">${escapeXML(id)}</dc:identifier>
     <dc:title>${escapeXML(title)}</dc:title>
     <dc:language>${escapeXML(lang)}</dc:language>
-    <dc:creator>${escapeXML(author)}</dc:creator>
+    <dc:creator>${escapeXML(author)}</dc:creator>${(contributors || [])
+        .map(
+            (t) =>
+                `\n    <dc:contributor>${escapeXML(t)}</dc:contributor>`,
+        )
+        .join("")}
     <dc:date>${escapeXML(date)}</dc:date>
     <meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d+Z$/, "Z")}</meta>
   </metadata>
@@ -1812,18 +1845,45 @@ hr { border: 0; border-top: 1px solid #ddd; margin: 1rem 0; }`;
                     );
                 return btoa(s);
             }
-            // Отличие от converter.html: здесь \w заменён на Unicode-классы,
-            // чтобы кириллические названия не схлопывались в "book".
-            // И без NFKD: «й» разложилась бы на «и»+breve, а breve
-            // срезался бы → «Ночнои_дозор» вместо «Ночной_дозор».
+            // Имя EPUB: пробелы и пунктуация сохраняются (решение
+            // 18.12.2026) — «01. Стража! Стража!.epub» вместо
+            // «01._Стража_Стража»; срезаются лишь Windows-небезопасные;
+            // \s+ → один пробел; обрезка 80. Кириллица сохраняется
+            // (в оригинальном converter.html \w — только ASCII).
             function slugify(s) {
                 return (
                     (s || "book")
-                        .replace(/[^\p{L}\p{N}\s._-]+/gu, "")
+                        .replace(/[/\\:*?"<>|]/g, "")
+                        .replace(/\s+/g, " ")
                         .trim()
-                        .replace(/\s+/g, "_")
                         .substring(0, 80) || "book"
                 );
+            }
+
+            // Флибустовская приписка в <book-title>: «(пер. … под ред. …)».
+            // Убирается, если скобка начинается с «пер/перевод/под ред».
+            // Lookahead вместо \b: в JS \b — ASCII-only, кириллическая
+            // «р» не word-char, и \b после «пер» не сработал бы.
+            function stripTranslationNote(title) {
+                const t = (title || "").trim();
+                const out = t
+                    .replace(/\s*\(([^)]*)\)/g, (m, inner) =>
+                        /^(пер|перевод|под\s*ред)(?=[.\s]|$)/i.test(
+                            inner.trim(),
+                        )
+                            ? ""
+                            : m,
+                    )
+                    .trim();
+                return out || t;
+            }
+
+            // Номер из имени файла («01. Стража…») — в EPUB-имя:
+            // порядок партии виден в библиотеке ридера
+            function withNumberPrefix(srcStem, name) {
+                const m = /^(\d{1,4})[.)]/.exec(srcStem || "");
+                if (!m || name.startsWith(m[1])) return name;
+                return `${m[1]}. ${name}`;
             }
             function generateUUIDv4() {
                 const rnd = crypto.getRandomValues(new Uint8Array(16));

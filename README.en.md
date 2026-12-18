@@ -51,7 +51,10 @@ no servers. 🚀
    images), **«📕 Только обложки»** (keep only the cover image) and
    **«📄 Только текст»** (no images); they are mutually exclusive.
 3. Click **Скачать ZIP** — the archive mirrors the input structure; EPUB
-   filenames come from `<book-title>` (Cyrillic preserved).
+   filenames come from `<book-title>`: spaces and punctuation are kept,
+   a number prefix from the filename («01. …») is kept, and a
+   «(пер. … под ред. …)» note is dropped — the translator moves to
+   `<dc:contributor>`.
 4. Damaged files are repaired and marked "repaired"; hopeless ones land in
    "failed" — the batch never aborts.
 

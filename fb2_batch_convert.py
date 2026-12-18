@@ -382,11 +382,41 @@ def serialize_section(section, binaries):
 
 # ---------------------------------------------------------------- FB2 → EPUB
 
+_PAREN_RE = re.compile(r"\s*\(([^)]*)\)")
+_TRANS_START_RE = re.compile(r"^(пер|перевод|под\s*ред)\b", re.I)
+_NUM_PREFIX_RE = re.compile(r"^(\d{1,4})[.)]")
+
+
+def strip_translation_note(title):
+    """Флибустовская приписка в <book-title>: «(пер. … под ред. …)».
+    Убирается, если скобка начинается с «пер/перевод/под ред»."""
+    t = (title or "").strip()
+    out = _PAREN_RE.sub(
+        lambda m: ""
+        if _TRANS_START_RE.match(m.group(1).strip())
+        else m.group(0),
+        t,
+    ).strip()
+    return out or t
+
+
 def slugify(s):
-    # Без NFKD: «й» разложилась бы на «и»+breve, а breve срезался бы → «и»
-    s = re.sub(r"[^\w\s.-]+", "", s or "book", flags=re.UNICODE)
-    s = re.sub(r"\s+", "_", s.strip())[:80]
+    # Пробелы и пунктуация сохраняются (решение 18.12.2026):
+    # «01. Стража! Стража!.epub» вместо «01._Стража_Стража»;
+    # срезаются лишь Windows-небезопасные; \s+ → один пробел; обрезка 80.
+    # Без NFKD: «й» не разложилась бы на «и»+breve.
+    s = re.sub(r'[/\\:*?"<>|]', "", s or "book")
+    s = re.sub(r"\s+", " ", s).strip()[:80]
     return s or "book"
+
+
+def with_number_prefix(src_stem, name):
+    """Номер из имени файла («01. Стража…») сохраняется в EPUB-имени —
+    порядок партии виден в библиотеке ридера."""
+    m = _NUM_PREFIX_RE.match(src_stem or "")
+    if not m or name.startswith(m.group(1)):
+        return name
+    return f"{m.group(1)}. {name}"
 
 
 def collect_binaries(root, keep=None):
@@ -434,10 +464,12 @@ def extract_metadata(root, fallback_title=None):
     title_info = next((e for e in root.iter() if ln(e.tag) == "title-info"), None)
     title = fallback_title or "Untitled"
     author, lang, date = "Unknown Author", "en", ""
+    translators = []
     if title_info is not None:
         bt = next((e for e in title_info.iter() if ln(e.tag) == "book-title"), None)
         if bt is not None and (bt.text or "").strip():
-            title = bt.text.strip()
+            # «(пер. … под ред. …)» — приписка Флибусты, в имя не идёт
+            title = strip_translation_note(bt.text.strip())
         ae = next((e for e in children(title_info, "author")), None)
         if ae is not None:
             parts = []
@@ -456,7 +488,19 @@ def extract_metadata(root, fallback_title=None):
         de = next((e for e in children(title_info, "date")), None)
         if de is not None:
             date = de.get("value") or (de.text or "").strip()
-    return {"title": title, "author": author, "lang": lang, "date": date}
+        # <translator> — в dc:contributor: информация о переводчике
+        # сохраняется, даже когда приписка «(пер. …)» убрана из заголовка
+        for te in title_info.iter():
+            if ln(te.tag) == "translator":
+                parts = []
+                for sub in ("first-name", "middle-name", "last-name"):
+                    n = next((e for e in children(te, sub)), None)
+                    if n is not None and (n.text or "").strip():
+                        parts.append(n.text.strip())
+                if parts:
+                    translators.append(" ".join(parts))
+    return {"title": title, "author": author, "lang": lang, "date": date,
+            "translators": translators}
 
 
 def extract_chapters(root, binaries):
@@ -569,13 +613,17 @@ def build_content_opf(meta, manifest_items, spine_ids):
         f'<itemref idref="{escape_xml(i)}" />' for i in spine_ids
     )
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    contributor_xml = "".join(
+        f'\n    <dc:contributor>{escape_xml(t)}</dc:contributor>'
+        for t in (meta.get("translators") or [])
+    )
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="pub-id" version="3.0" xml:lang="{escape_xml(lang)}">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="pub-id">{escape_xml(uid)}</dc:identifier>
     <dc:title>{escape_xml(meta["title"] or "Untitled")}</dc:title>
     <dc:language>{escape_xml(lang)}</dc:language>
-    <dc:creator>{escape_xml(meta["author"] or "Unknown Author")}</dc:creator>
+    <dc:creator>{escape_xml(meta["author"] or "Unknown Author")}</dc:creator>{contributor_xml}
     <dc:date>{escape_xml(meta["date"] or modified[:10])}</dc:date>
     <meta property="dcterms:modified">{modified}</meta>
   </metadata>
@@ -775,14 +823,17 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
         for book, data, repaired, removed, err in converted:
             rel_dir = book.parent.relative_to(base)
             arc_dir = rel_dir  # samaya structura papok
-            epub_name = slugify(_title_of(book) or fallback_name(book)) + ".epub"
+            base_title = strip_translation_note(
+                _title_of(book) or fallback_name(book)
+            )
+            # Номер из имени файла («01. …») — сохраняется в EPUB-имени
+            epub_base = with_number_prefix(book.stem, base_title)
+            epub_name = f"{epub_base}.epub"
             # дедупликация имён в одной папке
             key = (arc_dir, epub_name)
             n = 2
             while key in seen_names:
-                epub_name = (
-                    f"{slugify(_title_of(book) or fallback_name(book))}_{n}.epub"
-                )
+                epub_name = f"{epub_base}_{n}.epub"
                 key = (arc_dir, epub_name)
                 n += 1
             seen_names.add(key)
