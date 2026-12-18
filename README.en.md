@@ -13,7 +13,8 @@ no servers. 🚀
 ## Features
 - Convert FB2 → EPUB instantly
 - **Batch mode**: drop a folder (recursively), a zip archive, or multiple
-  .fb2/.xml files — get one zip back with the same folder structure
+  .fb2/.xml/.fb2.zip files — get one zip back with the same folder
+  structure (.fb2.zip is the Flibusta format: the FB2 inside is unwrapped)
 - **Repair of damaged FB2**: 64K NUL holes, truncated tails, missing
   `<body>`/prolog, unbalanced nesting — the file is converted and marked
   "repaired"
@@ -42,7 +43,7 @@ no servers. 🚀
 1. Open [`batch.html`](https://VT-1.github.io/epub-converter/batch.html)
    **or** open the local `batch.html` file in your browser.
 2. Drag a **folder** (with subfolders), a **.zip** archive, or pick several
-   **.fb2/.xml** files (the «📁 Выбрать папку» / «📄 Файлы / zip» buttons).
+   **.fb2/.xml/.fb2.zip** files (the «📁 Выбрать папку» / «📄 Файлы / zip» buttons).
    Optional checkboxes: **«📱 Слабые устройства»** (downscale and recompress
    images) and **«📄 Только текст»** (no images); they are mutually
    exclusive.

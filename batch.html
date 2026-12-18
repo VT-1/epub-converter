@@ -65,7 +65,8 @@
                         />
                     </svg>
                     <p class="text-lg font-semibold text-gray-700 mb-2">
-                        Перетащите папку, zip-архив или несколько .fb2 файлов
+                        Перетащите папку, zip-архив или несколько
+                        .fb2 / .fb2.zip файлов
                     </p>
                     <p class="text-sm text-gray-500 mb-4">
                         или выберите ниже
@@ -118,7 +119,7 @@
                     <input
                         type="file"
                         id="fileInput"
-                        accept=".fb2,.xml,.zip"
+                        accept=".fb2,.xml,.zip,.fb2.zip"
                         multiple
                         class="hidden"
                     />
@@ -426,7 +427,12 @@
                 const books = [];
                 let zipFile = null;
                 for (const f of files) {
-                    if (f.name.toLowerCase().endsWith(".zip")) {
+                    const lower = f.name.toLowerCase();
+                    // .fb2.zip — это книга (формат Флибусты),
+                    // прочие .zip — контейнер
+                    if (lower.endsWith(".fb2.zip")) {
+                        books.push({ path: f.name, file: f });
+                    } else if (lower.endsWith(".zip")) {
                         if (!zipFile) zipFile = f;
                     } else books.push({ path: f.name, file: f });
                 }
@@ -1108,16 +1114,67 @@
                 imgReport.classList.add("hidden");
                 imgReportList.innerHTML = "";
 
-                const fb2books = books.filter((b) =>
-                    /\.(fb2|xml)$/i.test(b.path),
+                let fb2books = books.filter((b) =>
+                    /\.(fb2|xml|fb2\.zip)$/i.test(b.path),
                 );
                 if (!fb2books.length) {
                     showError(
-                        "В входе нет ни одного .fb2 или .xml-файла " +
+                        "В входе нет ни одного .fb2, .xml или .fb2.zip-файла " +
                             `(файлов всего: ${books.length}).`,
                     );
                     return;
                 }
+                // .fb2.zip (формат Флибусты): распаковываем, берём первый
+                // .fb2/.xml внутри; в отчёте книга сохраняет исходный путь.
+                // Пустые/битые .fb2.zip — сразу в ошибки (паритет с CLI),
+                // а не «восстановленный EPUB» из мусора.
+                const ready = [];
+                const zipFailEarly = [];
+                for (const b of fb2books) {
+                    if (!/\.fb2\.zip$/i.test(b.path)) {
+                        ready.push(b);
+                        continue;
+                    }
+                    let inner = null;
+                    try {
+                        const zip = await JSZip.loadAsync(
+                            await b.file.arrayBuffer(),
+                        );
+                        zip.forEach((relPath, f) => {
+                            if (
+                                !inner &&
+                                !f.dir &&
+                                /\.(fb2|xml)$/i.test(relPath)
+                            )
+                                inner = { relPath, f };
+                        });
+                    } catch {
+                        /* битый архив → inner остаётся null */
+                    }
+                    if (!inner) {
+                        zipFailEarly.push({
+                            path: b.path,
+                            err: "в .fb2.zip нет ни одного .fb2/.xml файла",
+                        });
+                    } else {
+                        try {
+                            const bytes = await inner.f.async("uint8array");
+                            b.file = new File(
+                                [bytes],
+                                inner.relPath.split("/").pop(),
+                            );
+                            ready.push(b);
+                        } catch (err) {
+                            zipFailEarly.push({
+                                path: b.path,
+                                err:
+                                    "не удалось прочитать .fb2.zip: " +
+                                    (err.message || err),
+                            });
+                        }
+                    }
+                }
+                fb2books = ready;
 
                 showProgress(2, `Найдено книг: ${fb2books.length}`);
                 const n = fb2books.length;
@@ -1262,6 +1319,8 @@
                 });
                 repGroup.classList.toggle("hidden", !repairedCount);
 
+                // .fb2.zip без FB2 внутри — ранние ошибки (паритет с CLI)
+                fail.unshift(...zipFailEarly);
                 failCount.textContent = fail.length;
                 fail.forEach((f) => {
                     const li = document.createElement("li");

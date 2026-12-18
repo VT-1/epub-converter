@@ -6,7 +6,7 @@ FB2 → EPUB batch converter.
 на Python (только stdlib). Логика ONE-TO-ONE с оригиналом (разбиение по
 секциям, binary-изображения, EPUB 3 nav/content.opf), добавлен батч-режим:
 
-  Вход:  папка (рекурсивно) или .zip-архив с .fb2/.xml файлами.
+  Вход:  папка (рекурсивно) или .zip-архив с .fb2/.xml/.fb2.zip файлами.
   Выход: zip-архив с .epub, разложенными по той же структуре папок.
 
 Использование:
@@ -125,8 +125,22 @@ def decode_fb2(raw: bytes) -> str:
     return best[1].lstrip("\ufeff") if best else ""
 
 
+def book_bytes(path: Path) -> bytes:
+    """Байты FB2: .fb2/.xml напрямую, .fb2.zip — первый .fb2/.xml внутри."""
+    if path.name.lower().endswith(".fb2.zip"):
+        with zipfile.ZipFile(path) as zf:
+            for info in zf.infolist():
+                n = info.filename.lower()
+                if not info.is_dir() and (
+                    n.endswith(".fb2") or n.endswith(".xml")
+                ):
+                    return zf.read(info)
+        raise ValueError("в .fb2.zip нет ни одного .fb2/.xml файла")
+    return path.read_bytes()
+
+
 def read_fb2(path: Path) -> str:
-    return decode_fb2(path.read_bytes())
+    return decode_fb2(book_bytes(path))
 
 
 # ---------------------------------------------------------------- repair
@@ -543,7 +557,7 @@ def fb2_to_epub(fb2_path: Path, no_images=False):
     """Конвертация одного FB2 в EPUB-байты → (bytes, repaired).
     no_images=True — текстовый EPUB без изображений.
     Бросает ValueError при ошибке."""
-    raw = fb2_path.read_bytes()
+    raw = book_bytes(fb2_path)
     text = decode_fb2(raw)
     # 64K NUL-дыра — повреждение источника: mark as repaired, даже если
     # XML после срезки NUL well-formed
@@ -634,7 +648,13 @@ def fb2_to_epub(fb2_path: Path, no_images=False):
 def find_books(base: Path):
     books = []
     for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in (".fb2", ".xml"):
+        if not p.is_file():
+            continue
+        s = p.suffix.lower()
+        # .fb2.zip (формат Флибусты) — zip с одним FB2 внутри
+        if s in (".fb2", ".xml") or (
+            s == ".zip" and p.name.lower().endswith(".fb2.zip")
+        ):
             books.append(p)
     return books
 
@@ -670,7 +690,7 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
 
     books = find_books(base)
     if not books:
-        raise SystemExit(f"В {input_path} не найдено ни одного .fb2/.xml файла")
+        raise SystemExit(f"В {input_path} не найдено ни одного .fb2/.xml/.fb2.zip файла")
 
     # Параллельная конвертация: по книге на ядро (пул процессов — только
     # когда книг больше одной; stdlib-only сохраняется).
@@ -684,17 +704,25 @@ def convert_batch(input_path: Path, output: Path, keep_structure=False,
 
     results = {"ok": [], "fail": [], "removed_books": []}
     seen_names = set()
+
+    def fallback_name(book: Path) -> str:
+        # «Книга.fb2.zip» → «Книга», а не «Книга.fb2»
+        stem = book.stem
+        return stem[:-4] if book.name.lower().endswith(".fb2.zip") else stem
+
     # EPUB уже deflate-нут — во внешнем zip храним без пережатия
     with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as out:
         for book, data, repaired, removed, err in converted:
             rel_dir = book.parent.relative_to(base)
             arc_dir = rel_dir  # samaya structura papok
-            epub_name = slugify(_title_of(book) or book.stem) + ".epub"
+            epub_name = slugify(_title_of(book) or fallback_name(book)) + ".epub"
             # дедупликация имён в одной папке
             key = (arc_dir, epub_name)
             n = 2
             while key in seen_names:
-                epub_name = f"{slugify(_title_of(book) or book.stem)}_{n}.epub"
+                epub_name = (
+                    f"{slugify(_title_of(book) or fallback_name(book))}_{n}.epub"
+                )
                 key = (arc_dir, epub_name)
                 n += 1
             seen_names.add(key)
@@ -739,7 +767,7 @@ def _title_of(book: Path):
 
 def main():
     ap = argparse.ArgumentParser(description="Пакетный FB2 → EPUB конвертер")
-    ap.add_argument("input", help="папка или zip с .fb2/.xml")
+    ap.add_argument("input", help="папка или zip с .fb2/.xml/.fb2.zip")
     ap.add_argument("-o", "--output", help="путь итогового .zip")
     ap.add_argument("--keep-structure", action="store_true",
                     help="не отбрасывать единственную корневую папку во входном zip")
