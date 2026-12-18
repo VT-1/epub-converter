@@ -4,10 +4,6 @@ A lightweight tool (HTML + JS) to convert **FB2** ebooks into **EPUB**.
 Everything runs client-side in the browser — fast, private, no installs,
 no servers. 🚀
 
-> **This is a fork** of [AlekseyFadeev/epub-converter](https://github.com/AlekseyFadeev/epub-converter)
-> adding a **batch mode**: whole folders (with subfolders) or a zip archive →
-> a single zip of EPUBs mirroring the input folder structure.
-
 🌐 [Русская версия](README.md)
 
 👉 **Try it online:** the [**batch converter — folder/zip → zip**](https://VT-1.github.io/epub-converter/batch.html)
@@ -93,6 +89,10 @@ Pull requests, issues, and suggestions are welcome — fork and adapt freely.
 [MIT](./LICENSE) — free to use, share, and modify.
 
 ---
+> **This is a fork** of [AlekseyFadeev/epub-converter](https://github.com/AlekseyFadeev/epub-converter)
+> adding a **batch mode**: whole folders (with subfolders) or a zip archive →
+> a single zip of EPUBs mirroring the input folder structure.
+
 *The batch mode (`batch.html`) and the CLI script (`fb2_batch_convert.py`)
 are AI-assisted additions to the fork (Hermes Agent); the original
 `converter.html` is the work of AlekseyFadeev.*

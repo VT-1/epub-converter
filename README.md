@@ -3,10 +3,6 @@
 Лёгкий инструмент (HTML + JS) для конвертации книг **FB2** в **EPUB**.
 Всё считается в браузере — быстро, приватно, без установок и серверов. 🚀
 
-> **Это форк** [AlekseyFadeev/epub-converter](https://github.com/AlekseyFadeev/epub-converter)
-> с **пакетным режимом**: целые папки (с подпапками) или zip-архив → один
-> zip-архив с EPUB, разложенными по той же структуре папок.
-
 🌐 [English version](README.en.md)
 
 👉 **Попробовать онлайн:** [**пакетный конвертер — папки/zip → zip**](https://VT-1.github.io/epub-converter/batch.html)
@@ -95,6 +91,10 @@ python3 fb2_batch_convert.py books.zip -o result.zip
 [MIT](./LICENSE) — свободное использование, распространение и изменение.
 
 ---
+> **Это форк** [AlekseyFadeev/epub-converter](https://github.com/AlekseyFadeev/epub-converter)
+> с **пакетным режимом**: целые папки (с подпапками) или zip-архив → один
+> zip-архив с EPUB, разложенными по той же структуре папок.
+
 *Пакетный режим (`batch.html`) и CLI-скрипт (`fb2_batch_convert.py`) —
 результат ИИ-доработки форка (Hermes Agent); оригинальный `converter.html` —
 работа AlekseyFadeev.*
