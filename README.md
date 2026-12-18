@@ -9,10 +9,7 @@
 
 🌐 [English version](README.en.md)
 
-👉 **Попробовать онлайн:**
-- [**Пакетный конвертер — папки/zip → zip**](https://VT-1.github.io/epub-converter/batch.html) ← новая страница этого форка
-- [Оригинальный конвертер одного файла](https://AlekseyFadeev.github.io/epub-converter/converter.html)
-- [Конвертер одного файла (форк)](https://VT-1.github.io/epub-converter/converter.html)
+👉 **Попробовать онлайн:** [**пакетный конвертер — папки/zip → zip**](https://VT-1.github.io/epub-converter/batch.html)
 
 ⭐ Если проект полезен — поставьте звезду, это помогает другим его найти!
 
@@ -30,11 +27,6 @@
   HTML-файл
 
 ## Использование
-
-### Один файл
-1. Откройте [версию на GitHub Pages](https://AlekseyFadeev.github.io/epub-converter/converter.html)
-   **или** скачайте `converter.html` и откройте его в браузере.
-2. Перетащите FB2-файл, нажмите **Convert to EPUB** — готово!
 
 ### Пакетный режим
 1. Откройте [`batch.html`](https://VT-1.github.io/epub-converter/batch.html)
@@ -62,10 +54,10 @@ python3 fb2_batch_convert.py books.zip -o result.zip
 единственную корневую папку входного зипа; `--include-fb2` — класть
 исходники рядом с EPUB. Код возврата 1, если часть файлов не сконвертировалась.
 
-## Пакетная версия: отличия от оригинала
+## Отличия от оригинала
 - Имена EPUB строятся из `<book-title>` через slugify, **сохраняющим
-  Unicode-буквы** (в `converter.html` `\w` — только ASCII, и кириллические
-  названия схлопывались в `book`).
+  Unicode-буквы** (в оригинальном `converter.html` `\w` — только ASCII,
+  и кириллические названия схлопывались в `book`).
 - **Повреждённые FB2 чинятся вместо «пропустить»**: вырезание NUL на уровне
   байтов (дыры от сбоя записи 64 KiB), обрезанные хвосты, отсутствующие
   `<body>`/пролог, несбалансированная вложенность (закрывающий тег закрывает
@@ -79,7 +71,8 @@ python3 fb2_batch_convert.py books.zip -o result.zip
 - Если в зипе ровно одна корневая папка и файлов в корне нет — она
   отбрасывается (её содержимое становится корнем структуры).
 - Логика конвертации (секции→главы, `<binary>`→изображения, EPUB 3 nav/
-  content.opf, mimetype STORED первым) — 1:1 с `converter.html`.
+  content.opf, mimetype STORED первым) — 1:1 с `converter.html`
+  [оригинала](https://alekseyfadeev.github.io/epub-converter/converter.html).
 
 ## Разработка
 Проект — самодостаточный HTML + JS-файл; правьте и расширяйте его напрямую,

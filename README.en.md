@@ -10,10 +10,7 @@ no servers. 🚀
 
 🌐 [Русская версия](README.md)
 
-👉 **Try it online:**
-- [**Batch converter — folder/zip → zip**](https://VT-1.github.io/epub-converter/batch.html) ← the new page of this fork
-- [Original single-file converter](https://AlekseyFadeev.github.io/epub-converter/converter.html)
-- [Single-file converter (fork)](https://VT-1.github.io/epub-converter/converter.html)
+👉 **Try it online:** the [**batch converter — folder/zip → zip**](https://VT-1.github.io/epub-converter/batch.html)
 
 ⭐ If you find this project useful, please give it a star — it helps others discover it!
 
@@ -31,11 +28,6 @@ no servers. 🚀
   HTML file
 
 ## Usage
-
-### Single file
-1. Open the [GitHub Pages version](https://AlekseyFadeev.github.io/epub-converter/converter.html)
-   **or** download `converter.html` and open it in your browser.
-2. Drop an FB2 file, click **Convert to EPUB** — that's it!
 
 ### Batch mode
 1. Open [`batch.html`](https://VT-1.github.io/epub-converter/batch.html)
@@ -62,10 +54,10 @@ Options: `-o` — output path; `--keep-structure` — keep a single root folder
 of the input zip; `--include-fb2` — also include the sources next to the
 EPUBs. Exit code 1 if some files failed to convert.
 
-## Batch version: differences from the original
+## Differences from the original
 - EPUB names come from `<book-title>` via a slugify that **preserves
-  Unicode letters** (in `converter.html` `\w` is ASCII-only, so Cyrillic
-  titles collapsed to `book`).
+  Unicode letters** (in the original `converter.html` `\w` is ASCII-only,
+  so Cyrillic titles collapsed to `book`).
 - **Damaged FB2 are repaired instead of skipped**: byte-level NUL strip
   (64 KiB write-failure holes), truncated tails, missing `<body>`/prolog,
   unbalanced nesting (a closer first closes the openers "above" it), C0
@@ -78,7 +70,8 @@ EPUBs. Exit code 1 if some files failed to convert.
 - If a zip has exactly one root folder and no files in the root, it is
   dropped (its content becomes the root of the structure).
 - The conversion logic (sections→chapters, `<binary>`→images, EPUB 3 nav/
-  content.opf, mimetype STORED first) is 1:1 with `converter.html`.
+  content.opf, mimetype STORED first) is 1:1 with the
+  [original `converter.html`](https://alekseyfadeev.github.io/epub-converter/converter.html).
 
 ## Development
 This project is a self-contained HTML + JS file — tweak or extend it
