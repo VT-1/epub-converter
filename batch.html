@@ -654,7 +654,7 @@
                         (fixed.repaired &&
                             !xmlDoc.querySelector("parsererror"));
                     if (xmlDoc.querySelector("parsererror"))
-                        throw new Error("Invalid FB2/XML");
+                        throw new Error("невалидный FB2/XML");
                 }
                 // Fallback-заголовок из имени файла, если нет <book-title>
                 const fallbackTitle =
@@ -679,7 +679,7 @@
                 });
                 const chapters = extractChapters(xmlDoc, binaries);
                 if (!chapters.length)
-                    throw new Error("No content sections found");
+                    throw new Error("в FB2 не найдено ни одной контент-секции");
 
                 const lang = (meta.language || "en").toLowerCase();
                 const zip = new JSZip();
